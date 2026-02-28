@@ -2,6 +2,7 @@ import os
 import glob
 import argparse
 import math
+import torch
 import lightning as L
 from lightning.pytorch.callbacks import LearningRateMonitor, ModelCheckpoint
 from lightning.pytorch.loggers import CSVLogger, TensorBoardLogger
@@ -30,6 +31,15 @@ def find_latest_checkpoint(logs_dir="lightning_logs"):
     # Return the most recently modified checkpoint
     latest = max(all_ckpts, key=os.path.getmtime)
     return latest
+
+
+def is_full_training_checkpoint(ckpt_path):
+    """Return True if checkpoint contains optimizer/scheduler state for exact training resume."""
+    ckpt = torch.load(ckpt_path, map_location="cpu")
+    if not isinstance(ckpt, dict):
+        return False
+    optimizer_states = ckpt.get("optimizer_states", None)
+    return isinstance(optimizer_states, list) and len(optimizer_states) > 0
 
 
 def main():
@@ -62,7 +72,7 @@ def main():
                        help="Gradient clipping value to reduce exploding gradients")
     parser.add_argument("--gradient_clip_algorithm", type=str, default="norm",
                        help="Gradient clipping algorithm: norm or value")
-    
+        
     # Logging and checkpointing
     parser.add_argument("--log_every_n_steps", type=int, default=50,
                        help="Log metrics every N steps")
@@ -127,6 +137,18 @@ def main():
         swinir_ckpt=args.swinir_ckpt,
         lr=args.lr,
     )
+
+    # If checkpoint is weights-only, load weights manually and start with fresh optimizer state.
+    if checkpoint_path:
+        if is_full_training_checkpoint(checkpoint_path):
+            print("🔁 Full training checkpoint detected (model + optimizer state).")
+        else:
+            ckpt = torch.load(checkpoint_path, map_location="cpu")
+            state_dict = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
+            model.load_state_dict(state_dict, strict=True)
+            checkpoint_path = None
+            print("⚠️ Weights-only checkpoint detected.")
+            print("   Loaded model weights and will continue training with a fresh optimizer state.\n")
 
     # Setup callbacks
     ckpt = ModelCheckpoint(

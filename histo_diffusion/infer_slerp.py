@@ -356,6 +356,117 @@ def interpolate_slice(
     return pred, I_RM_top, I_RM_bottom
 
 
+def _axis_starts(length: int, tile_size: int, stride: int) -> list:
+    """Compute tile start indices that guarantee full coverage."""
+    if tile_size >= length:
+        return [0]
+    starts = list(range(0, length - tile_size + 1, stride))
+    if starts[-1] != length - tile_size:
+        starts.append(length - tile_size)
+    return starts
+
+
+def _blend_window(height: int, width: int, overlap: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """Create a 2D cosine blend window to smooth tile seams."""
+    ov_h = min(overlap, max(0, height // 2 - 1))
+    ov_w = min(overlap, max(0, width // 2 - 1))
+
+    wy = torch.ones(height, device=device, dtype=dtype)
+    wx = torch.ones(width, device=device, dtype=dtype)
+
+    if ov_h > 0:
+        ramp_h = torch.hann_window(2 * ov_h, periodic=False, device=device, dtype=dtype)
+        wy[:ov_h] = ramp_h[:ov_h]
+        wy[-ov_h:] = ramp_h[ov_h:]
+
+    if ov_w > 0:
+        ramp_w = torch.hann_window(2 * ov_w, periodic=False, device=device, dtype=dtype)
+        wx[:ov_w] = ramp_w[:ov_w]
+        wx[-ov_w:] = ramp_w[ov_w:]
+
+    w2d = wy[:, None] * wx[None, :]
+    return w2d.unsqueeze(0).unsqueeze(0).clamp_min(1e-4)
+
+
+@torch.no_grad()
+def interpolate_slice_tiled(
+    model: HistoDiffusionModule,
+    img_top: torch.Tensor,
+    img_bottom: torch.Tensor,
+    alpha: float,
+    device: torch.device,
+    seed: int,
+    use_fp16: bool,
+    tile_size: int,
+    tile_overlap: int,
+) -> tuple:
+    """
+    Run interpolation patch-by-patch and blend outputs to reduce peak VRAM.
+
+    tile_size must be a multiple of 64 for efficient latent alignment.
+    """
+    _, _, h, w = img_top.shape
+    if img_bottom.shape != img_top.shape:
+        raise ValueError(f"Input shapes must match for tiled mode: {img_top.shape} vs {img_bottom.shape}")
+
+    tile_size = min(tile_size, h, w)
+    if tile_size < 64:
+        raise ValueError(f"--tile_size must be >=64 after clamping to image size, got {tile_size}.")
+    if tile_size % 64 != 0:
+        raise ValueError(f"--tile_size must be a multiple of 64, got {tile_size}.")
+    if tile_overlap < 0:
+        raise ValueError("--tile_overlap must be >= 0.")
+    if tile_overlap >= tile_size:
+        raise ValueError("--tile_overlap must be smaller than --tile_size.")
+
+    stride = tile_size - tile_overlap
+    ys = _axis_starts(h, tile_size, stride)
+    xs = _axis_starts(w, tile_size, stride)
+
+    pred_acc = torch.zeros((1, 3, h, w), device=device, dtype=torch.float32)
+    irm_top_acc = torch.zeros_like(pred_acc)
+    irm_bottom_acc = torch.zeros_like(pred_acc)
+    w_acc = torch.zeros((1, 1, h, w), device=device, dtype=torch.float32)
+
+    total = len(ys) * len(xs)
+    done = 0
+    for yi in ys:
+        for xi in xs:
+            done += 1
+            print(f"[info] Tile {done}/{total} @ y={yi}, x={xi}")
+            y2 = yi + tile_size
+            x2 = xi + tile_size
+
+            top_patch = img_top[:, :, yi:y2, xi:x2]
+            bottom_patch = img_bottom[:, :, yi:y2, xi:x2]
+
+            p_mid, p_irm_top, p_irm_bottom = interpolate_slice(
+                model=model,
+                img_top=top_patch,
+                img_bottom=bottom_patch,
+                alpha=alpha,
+                device=device,
+                seed=seed + done,
+                use_fp16=use_fp16,
+            )
+
+            ph, pw = p_mid.shape[2], p_mid.shape[3]
+            w_patch = _blend_window(ph, pw, tile_overlap, device=device, dtype=torch.float32)
+
+            pred_acc[:, :, yi:yi + ph, xi:xi + pw] += p_mid.float() * w_patch
+            irm_top_acc[:, :, yi:yi + ph, xi:xi + pw] += p_irm_top.float() * w_patch
+            irm_bottom_acc[:, :, yi:yi + ph, xi:xi + pw] += p_irm_bottom.float() * w_patch
+            w_acc[:, :, yi:yi + ph, xi:xi + pw] += w_patch
+
+            del top_patch, bottom_patch, p_mid, p_irm_top, p_irm_bottom, w_patch
+            _clear_cuda_cache()
+
+    pred = pred_acc / w_acc.clamp_min(1e-6)
+    irm_top = irm_top_acc / w_acc.clamp_min(1e-6)
+    irm_bottom = irm_bottom_acc / w_acc.clamp_min(1e-6)
+    return pred.clamp(0.0, 1.0), irm_top.clamp(0.0, 1.0), irm_bottom.clamp(0.0, 1.0)
+
+
 # ---------------------------------------------------------------------------
 # CLI entry-point
 # ---------------------------------------------------------------------------
@@ -409,6 +520,14 @@ def main() -> None:
         "--fp16", action="store_true",
         help="Use FP16 mixed precision on CUDA to reduce VRAM usage.",
     )
+    parser.add_argument(
+        "--tile_size", type=int, default=0,
+        help="Patch size for tiled inference (multiple of 64). 0 disables tiled mode.",
+    )
+    parser.add_argument(
+        "--tile_overlap", type=int, default=128,
+        help="Overlap in pixels between adjacent tiles in tiled mode.",
+    )
     args = parser.parse_args()
 
     # --- Argument validation -----------------------------------------------
@@ -448,14 +567,31 @@ def main() -> None:
     print(f"[info] img_bottom : {tuple(img_bottom.shape)}  {args.img_bottom}")
 
     # --- Run interpolation pipeline --------------------------------------------
-    print(f"[info] Running Slerp interpolation (α={args.alpha}, seed={args.seed}) …")
-    I_mid, I_RM_top, I_RM_bottom = interpolate_slice(
-        model, img_top, img_bottom,
-        alpha=args.alpha,
-        device=device,
-        seed=args.seed,
-        use_fp16=args.fp16,
-    )
+    if args.tile_size > 0:
+        print(
+            f"[info] Running tiled Slerp interpolation "
+            f"(tile={args.tile_size}, overlap={args.tile_overlap}, α={args.alpha}, seed={args.seed}) …"
+        )
+        I_mid, I_RM_top, I_RM_bottom = interpolate_slice_tiled(
+            model=model,
+            img_top=img_top,
+            img_bottom=img_bottom,
+            alpha=args.alpha,
+            device=device,
+            seed=args.seed,
+            use_fp16=args.fp16,
+            tile_size=args.tile_size,
+            tile_overlap=args.tile_overlap,
+        )
+    else:
+        print(f"[info] Running Slerp interpolation (α={args.alpha}, seed={args.seed}) …")
+        I_mid, I_RM_top, I_RM_bottom = interpolate_slice(
+            model, img_top, img_bottom,
+            alpha=args.alpha,
+            device=device,
+            seed=args.seed,
+            use_fp16=args.fp16,
+        )
 
     # --- Save results ----------------------------------------------------------
     save_image(I_mid, str(out_path))

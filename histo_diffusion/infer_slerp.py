@@ -47,6 +47,12 @@ from PIL import Image
 from model import HistoDiffusionModule, _pad_to_multiple, _unpad
 
 
+def _clear_cuda_cache() -> None:
+    """Release cached CUDA blocks to reduce allocator fragmentation."""
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 # ---------------------------------------------------------------------------
 # Image I/O helpers
 # ---------------------------------------------------------------------------
@@ -179,6 +185,10 @@ def build_and_load(args, device: torch.device) -> HistoDiffusionModule:
     state_dict = ckpt.get("state_dict", ckpt)
     model.load_state_dict(state_dict, strict=True)
 
+    if args.fp16 and device.type == "cuda":
+        # Halve model memory footprint during inference.
+        model.half()
+
     # Configure scheduler to match training objective and set inference steps
     model.noise_scheduler.register_to_config(prediction_type="epsilon")
     model.noise_scheduler.set_timesteps(args.steps)
@@ -198,6 +208,7 @@ def interpolate_slice(
     alpha:      float,
     device:     torch.device,
     seed:       int = 42,
+    use_fp16:   bool = False,
 ) -> tuple:
     """
     Predict the intermediate histopathology slice between img_top and img_bottom.
@@ -233,30 +244,22 @@ def interpolate_slice(
             f"Both slices must have identical spatial dimensions."
         )
 
-    # ------------------------------------------------------------------
-    # Step 2: Content latents via VAE encoder.
-    #         z = VAE_enc(I)  →  latent ∈ ℝ^(B×4×H/8×W/8)
-    # ------------------------------------------------------------------
-    z_top    = model._encode_vae(img_top_p)     # (B, 4, H/8, W/8)
-    z_bottom = model._encode_vae(img_bottom_p)  # (B, 4, H/8, W/8)
+    # Use autocast on CUDA to reduce activation memory pressure.
+    amp_enabled = use_fp16 and (device.type == "cuda")
 
     # ------------------------------------------------------------------
-    # Step 3: SwinIR restoration produces the histopathological prior image.
-    #         I_RM = SwinIR(I)        (frozen, 4× super-resolution)
+    # Steps 2-4: Sequential latent extraction to reduce peak VRAM.
     # ------------------------------------------------------------------
-    I_RM_top    = model.swinir(img_top_p).clamp(0.0, 1.0)
-    I_RM_bottom = model.swinir(img_bottom_p).clamp(0.0, 1.0)
+    with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=amp_enabled):
+        z_top = model._encode_vae(img_top_p)
+        I_RM_top = model.swinir(img_top_p).clamp(0.0, 1.0)
+        I_RM_top, _ = _pad_to_multiple(I_RM_top, 64)
+        c_RM_top = model._encode_vae(I_RM_top)
 
-    # SwinIR output preserves spatial size; re-apply padding for VAE compatibility
-    I_RM_top,    _ = _pad_to_multiple(I_RM_top,    64)
-    I_RM_bottom, _ = _pad_to_multiple(I_RM_bottom, 64)
-
-    # ------------------------------------------------------------------
-    # Step 4: Condition latents (c_RM) from the restored images.
-    #         c_RM = VAE_enc(I_RM)
-    # ------------------------------------------------------------------
-    c_RM_top    = model._encode_vae(I_RM_top)     # (B, 4, H/8, W/8)
-    c_RM_bottom = model._encode_vae(I_RM_bottom)  # (B, 4, H/8, W/8)
+        z_bottom = model._encode_vae(img_bottom_p)
+        I_RM_bottom = model.swinir(img_bottom_p).clamp(0.0, 1.0)
+        I_RM_bottom, _ = _pad_to_multiple(I_RM_bottom, 64)
+        c_RM_bottom = model._encode_vae(I_RM_bottom)
 
     # ------------------------------------------------------------------
     # Step 5: Slerp interpolation in latent space.
@@ -265,6 +268,10 @@ def interpolate_slice(
     # ------------------------------------------------------------------
     z_interp = slerp(z_top,    z_bottom,    alpha)
     c_interp = slerp(c_RM_top, c_RM_bottom, alpha)
+
+    # Free large tensors before entering the denoising loop.
+    del z_top, z_bottom, c_RM_top, c_RM_bottom
+    _clear_cuda_cache()
 
     # ------------------------------------------------------------------
     # Step 6: Forward diffusion — add DDPM noise to z_interp at t_max.
@@ -299,32 +306,40 @@ def interpolate_slice(
     cond = model.empty_prompt_embeds.to(device).expand(bsz, -1, -1)
 
     for t in model.noise_scheduler.timesteps:
-        t_int   = int(t.item())
+        t_int = int(t.item())
         t_batch = torch.full((bsz,), t_int, device=device, dtype=torch.long)
 
-        # ControlNet: condition on interpolated c_interp
-        concat_latents       = torch.cat([latents, c_interp], dim=1)
-        control_down, control_mid = model.controlnet(concat_latents, t_batch, cond)
+        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=amp_enabled):
+            # ControlNet: condition on interpolated c_interp
+            concat_latents = torch.cat([latents, c_interp], dim=1)
+            control_down, control_mid = model.controlnet(concat_latents, t_batch, cond)
 
-        # UNet: predict noise ε_θ using control signals from ControlNet
-        noise_pred = model.unet(
-            latents,
-            t_batch,
-            encoder_hidden_states=cond,
-            down_block_additional_residuals=control_down,
-            mid_block_additional_residual=control_mid,
-        ).sample
+            # UNet: predict noise ε_θ using control signals from ControlNet
+            noise_pred = model.unet(
+                latents,
+                t_batch,
+                encoder_hidden_states=cond,
+                down_block_additional_residuals=control_down,
+                mid_block_additional_residual=control_mid,
+            ).sample
 
         # Denoise one step: z_t → z_{t-1}
         latents = model.noise_scheduler.step(noise_pred, t_int, latents).prev_sample
+
+        # Release per-step intermediates aggressively in low-VRAM settings.
+        del concat_latents, control_down, control_mid, noise_pred
 
     # ------------------------------------------------------------------
     # Step 8: VAE decode — z_0 → pixel space.
     #         I_mid = VAE_dec(z_0 / scaling_factor)
     # ------------------------------------------------------------------
     latents = latents / model.vae.config.scaling_factor
-    pred    = model.vae.decode(latents).sample
+    with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=amp_enabled):
+        pred = model.vae.decode(latents).sample
     pred    = (pred / 2.0 + 0.5).clamp(0.0, 1.0)       # [-1, 1] → [0, 1]
+
+    del latents, z_interp, c_interp
+    _clear_cuda_cache()
 
     # ------------------------------------------------------------------
     # Step 9: Remove padding and apply colour statistics correction.
@@ -390,6 +405,10 @@ def main() -> None:
         "--save_debug", action="store_true",
         help="Also save I_RM_top and I_RM_bottom alongside the interpolated output.",
     )
+    parser.add_argument(
+        "--fp16", action="store_true",
+        help="Use FP16 mixed precision on CUDA to reduce VRAM usage.",
+    )
     args = parser.parse_args()
 
     # --- Argument validation -----------------------------------------------
@@ -409,6 +428,9 @@ def main() -> None:
     # --- Device ----------------------------------------------------------------
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[info] device : {device}")
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -432,6 +454,7 @@ def main() -> None:
         alpha=args.alpha,
         device=device,
         seed=args.seed,
+        use_fp16=args.fp16,
     )
 
     # --- Save results ----------------------------------------------------------

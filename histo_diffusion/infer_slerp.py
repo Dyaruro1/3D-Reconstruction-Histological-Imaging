@@ -253,11 +253,27 @@ def interpolate_slice(
     with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=amp_enabled):
         z_top = model._encode_vae(img_top_p)
         I_RM_top = model.swinir(img_top_p).clamp(0.0, 1.0)
+        # SwinIR may upscale by 4x. ControlNet needs c_RM and z_t with identical
+        # latent spatial size, so bring IRM back to input spatial resolution.
+        if I_RM_top.shape[2:] != img_top_p.shape[2:]:
+            I_RM_top = F.interpolate(
+                I_RM_top,
+                size=img_top_p.shape[2:],
+                mode="bilinear",
+                align_corners=False,
+            )
         I_RM_top, _ = _pad_to_multiple(I_RM_top, 64)
         c_RM_top = model._encode_vae(I_RM_top)
 
         z_bottom = model._encode_vae(img_bottom_p)
         I_RM_bottom = model.swinir(img_bottom_p).clamp(0.0, 1.0)
+        if I_RM_bottom.shape[2:] != img_bottom_p.shape[2:]:
+            I_RM_bottom = F.interpolate(
+                I_RM_bottom,
+                size=img_bottom_p.shape[2:],
+                mode="bilinear",
+                align_corners=False,
+            )
         I_RM_bottom, _ = _pad_to_multiple(I_RM_bottom, 64)
         c_RM_bottom = model._encode_vae(I_RM_bottom)
 

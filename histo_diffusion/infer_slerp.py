@@ -37,6 +37,7 @@ Usage
 
 import argparse
 import os
+import re
 from pathlib import Path
 
 import numpy as np
@@ -484,6 +485,166 @@ def interpolate_slice_tiled(
 
 
 # ---------------------------------------------------------------------------
+# Batch (sliding-window) interpolation
+# ---------------------------------------------------------------------------
+
+_IMAGE_EXTS = {".png", ".tif", ".tiff", ".jpg", ".jpeg"}
+
+
+def _parse_slice_number(path: Path) -> int | None:
+    """Return the first integer token found in the file stem, or None."""
+    m = re.search(r"(\d+)", path.stem)
+    return int(m.group(1)) if m else None
+
+
+def _make_output_name(reference_path: Path, mid_number: int) -> str:
+    """
+    Build the output filename by replacing the numeric token in
+    *reference_path*'s stem with *mid_number*, preserving zero-padding.
+
+    Example:  slice_00500_HE_full.tif  +  501  →  slice_00501_HE_full.tif
+    """
+    stem = reference_path.stem
+    m = re.search(r"(\d+)", stem)
+    if m:
+        pad = len(m.group(1))
+        new_stem = stem[: m.start()] + str(mid_number).zfill(pad) + stem[m.end() :]
+    else:
+        new_stem = stem + f"_{mid_number:05d}"
+    return new_stem + reference_path.suffix
+
+
+def run_batch(args, model, device: torch.device) -> None:
+    """
+    Sliding-window batch interpolation over a directory of slices.
+
+    For each consecutive pair (slice_N, slice_{N+step}) that both exist,
+    predict the midpoint slice_{N + step//2} and save it to *out_dir*.
+    After processing a pair the window advances by *step* slice numbers,
+    so the pairs are non-overlapping in the source slices:
+
+        step=2:  (00500,00502)→00501,  (00502,00504)→00503,  …
+        step=4:  (00500,00504)→00502,  (00504,00508)→00506,  …
+
+    Args:
+        args:   Parsed CLI arguments (must include batch_dir, out_dir, step,
+                alpha, seed, fp16, tile_size, tile_overlap, save_debug,
+                skip_existing).
+        model:  Loaded HistoDiffusionModule (eval, on device).
+        device: Torch device.
+    """
+    in_dir  = Path(args.batch_dir)
+    out_dir = Path(args.out_dir)
+    step    = args.step
+
+    if step < 2:
+        raise ValueError("--step must be >= 2.")
+    if step % 2 != 0:
+        raise ValueError(
+            f"--step must be even so that a unique midpoint exists; got {step}. "
+            "Use --step 2, 4, 6, … ."
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Collect all images and map slice_number → path
+    all_files = [p for p in in_dir.iterdir() if p.suffix.lower() in _IMAGE_EXTS]
+    if not all_files:
+        raise FileNotFoundError(f"No image files found in: {in_dir}")
+
+    slice_map: dict[int, Path] = {}
+    for f in sorted(all_files):
+        n = _parse_slice_number(f)
+        if n is not None:
+            slice_map[n] = f
+
+    if not slice_map:
+        raise RuntimeError(
+            f"Could not parse any numeric slice IDs from filenames in {in_dir}. "
+            "Expected names like slice_00500_HE_full.tif or 00500.png."
+        )
+
+    sorted_numbers = sorted(slice_map.keys())
+    num_set   = set(sorted_numbers)
+    num_index = {n: idx for idx, n in enumerate(sorted_numbers)}
+
+    # 2. Build non-overlapping pairs advancing by *step* in slice numbering
+    pairs: list[tuple[int, int, int]] = []
+    i = 0
+    while i < len(sorted_numbers):
+        top_num = sorted_numbers[i]
+        bot_num = top_num + step
+        if bot_num in num_set:
+            mid_num = top_num + step // 2
+            pairs.append((top_num, bot_num, mid_num))
+            i = num_index[bot_num]          # advance to the second file of this pair
+        else:
+            break                           # no partner at top_num + step → done
+
+    if not pairs:
+        print(f"[warn] No valid pairs found with --step {step}. "
+              f"Available slice numbers: {sorted_numbers[:10]} …")
+        return
+
+    print(f"[info] {len(pairs)} pairs to interpolate  (step={step}, α={args.alpha})")
+
+    # 3. Process each pair
+    for idx, (top_num, bot_num, mid_num) in enumerate(pairs, 1):
+        top_path = slice_map[top_num]
+        bot_path = slice_map[bot_num]
+        out_name = _make_output_name(top_path, mid_num)
+        out_path = out_dir / out_name
+
+        if args.skip_existing and out_path.exists():
+            print(f"[skip] ({idx}/{len(pairs)}) {out_path.name}")
+            continue
+
+        print(
+            f"[info] ({idx}/{len(pairs)})  "
+            f"{top_path.name}  +  {bot_path.name}  →  {out_path.name}"
+        )
+
+        img_top    = load_image(str(top_path),  device)
+        img_bottom = load_image(str(bot_path), device)
+
+        if args.tile_size > 0:
+            I_mid, I_RM_top, I_RM_bottom = interpolate_slice_tiled(
+                model=model,
+                img_top=img_top,
+                img_bottom=img_bottom,
+                alpha=args.alpha,
+                device=device,
+                seed=args.seed,
+                use_fp16=args.fp16,
+                tile_size=args.tile_size,
+                tile_overlap=args.tile_overlap,
+            )
+        else:
+            I_mid, I_RM_top, I_RM_bottom = interpolate_slice(
+                model=model,
+                img_top=img_top,
+                img_bottom=img_bottom,
+                alpha=args.alpha,
+                device=device,
+                seed=args.seed,
+                use_fp16=args.fp16,
+            )
+
+        save_image(I_mid, str(out_path))
+        print(f"[info]   → {out_path}")
+
+        if args.save_debug:
+            stem = out_path.stem
+            save_image(I_RM_top,    str(out_dir / f"{stem}_IRM_top.png"))
+            save_image(I_RM_bottom, str(out_dir / f"{stem}_IRM_bottom.png"))
+
+        del img_top, img_bottom, I_mid, I_RM_top, I_RM_bottom
+        _clear_cuda_cache()
+
+    print(f"[info] Batch done — {len(pairs)} slices written to {out_dir}")
+
+
+# ---------------------------------------------------------------------------
 # CLI entry-point
 # ---------------------------------------------------------------------------
 
@@ -491,14 +652,50 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Histo-Diffusion: Slerp-based intermediate H&E slice prediction."
     )
+
+    # ---- Single-image mode ----
     parser.add_argument(
-        "--img_top", type=str, required=True,
-        help="Path to the upper H&E slice image (PNG / TIFF).",
+        "--img_top", type=str, default=None,
+        help="Path to the upper H&E slice image (PNG / TIFF).  Required in single-image mode.",
     )
     parser.add_argument(
-        "--img_bottom", type=str, required=True,
-        help="Path to the lower H&E slice image (PNG / TIFF).",
+        "--img_bottom", type=str, default=None,
+        help="Path to the lower H&E slice image (PNG / TIFF).  Required in single-image mode.",
     )
+    parser.add_argument(
+        "--out", type=str, default=None,
+        help="Output path for the predicted intermediate slice (PNG / TIFF).  Required in single-image mode.",
+    )
+
+    # ---- Batch (sliding-window) mode ----
+    parser.add_argument(
+        "--batch_dir", type=str, default=None,
+        help=(
+            "Directory that contains the source slices.  "
+            "Activates batch mode: all image files are discovered, sorted by "
+            "numeric slice ID, and consecutive pairs separated by --step are "
+            "interpolated to produce the midpoint slice.  "
+            "Example:  --batch_dir data/slices  --out_dir results/interpolated  --step 2"
+        ),
+    )
+    parser.add_argument(
+        "--out_dir", type=str, default=None,
+        help="Output directory for batch mode (created if it does not exist).",
+    )
+    parser.add_argument(
+        "--step", type=int, default=2,
+        help=(
+            "Slice-number gap between the two source slices in batch mode.  "
+            "Must be a positive even integer.  "
+            "step=2 → (00500,00502)→00501;  step=4 → (00500,00504)→00502.  "
+            "Default: 2."
+        ),
+    )
+    parser.add_argument(
+        "--skip_existing", action="store_true",
+        help="In batch mode, skip output files that already exist on disk.",
+    )
+
     parser.add_argument(
         "--checkpoint", type=str, required=True,
         help="Path to the Histo-Diffusion .ckpt checkpoint file.",
@@ -511,10 +708,6 @@ def main() -> None:
         "--model_id", type=str,
         default="sd2-community/stable-diffusion-2-1",
         help="HuggingFace model ID for Stable Diffusion 2.1 (default: sd2-community/stable-diffusion-2-1).",
-    )
-    parser.add_argument(
-        "--out", type=str, required=True,
-        help="Output path for the predicted intermediate slice (PNG / TIFF).",
     )
     parser.add_argument(
         "--steps", type=int, default=50,
@@ -546,19 +739,51 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    # --- Argument validation -----------------------------------------------
+    # --- Mode detection --------------------------------------------------------
+    batch_mode  = args.batch_dir is not None
+    single_mode = (args.img_top is not None) or (args.img_bottom is not None) or (args.out is not None)
+
+    if batch_mode and single_mode:
+        parser.error(
+            "Cannot mix --batch_dir / --out_dir with --img_top / --img_bottom / --out.  "
+            "Choose one mode."
+        )
+    if not batch_mode and not single_mode:
+        parser.error(
+            "Specify either:\n"
+            "  Single-image mode : --img_top X --img_bottom Y --out Z\n"
+            "  Batch mode        : --batch_dir X --out_dir Y  [--step N]"
+        )
+
+    # --- Common validation -----------------------------------------------------
     if args.steps != 50:
         raise ValueError("Inference must use exactly 50 DDPM steps (--steps 50).")
     if not (0.0 <= args.alpha <= 1.0):
         raise ValueError(f"--alpha must be in [0, 1]; got {args.alpha}.")
-    if not os.path.isfile(args.img_top):
-        raise FileNotFoundError(f"img_top not found: {args.img_top}")
-    if not os.path.isfile(args.img_bottom):
-        raise FileNotFoundError(f"img_bottom not found: {args.img_bottom}")
     if not os.path.isfile(args.checkpoint):
         raise FileNotFoundError(f"checkpoint not found: {args.checkpoint}")
     if not os.path.isfile(args.swinir_ckpt):
         raise FileNotFoundError(f"swinir_ckpt not found: {args.swinir_ckpt}")
+
+    # --- Single-image validation -----------------------------------------------
+    if single_mode:
+        if not args.img_top:
+            parser.error("--img_top is required in single-image mode.")
+        if not args.img_bottom:
+            parser.error("--img_bottom is required in single-image mode.")
+        if not args.out:
+            parser.error("--out is required in single-image mode.")
+        if not os.path.isfile(args.img_top):
+            raise FileNotFoundError(f"img_top not found: {args.img_top}")
+        if not os.path.isfile(args.img_bottom):
+            raise FileNotFoundError(f"img_bottom not found: {args.img_bottom}")
+
+    # --- Batch-mode validation -------------------------------------------------
+    if batch_mode:
+        if not args.out_dir:
+            parser.error("--out_dir is required in batch mode.")
+        if not os.path.isdir(args.batch_dir):
+            raise FileNotFoundError(f"batch_dir not found: {args.batch_dir}")
 
     # --- Device ----------------------------------------------------------------
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -567,22 +792,30 @@ def main() -> None:
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-
     # --- Load model ------------------------------------------------------------
     print("[info] Loading Histo-Diffusion model …")
     model = build_and_load(args, device)
     model.eval()
     print("[info] Model loaded successfully.")
 
-    # --- Load input images -----------------------------------------------------
+    # ===========================================================================
+    # BATCH MODE
+    # ===========================================================================
+    if batch_mode:
+        run_batch(args, model, device)
+        return
+
+    # ===========================================================================
+    # SINGLE-IMAGE MODE
+    # ===========================================================================
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
     img_top    = load_image(args.img_top,    device)
     img_bottom = load_image(args.img_bottom, device)
     print(f"[info] img_top    : {tuple(img_top.shape)}   {args.img_top}")
     print(f"[info] img_bottom : {tuple(img_bottom.shape)}  {args.img_bottom}")
 
-    # --- Run interpolation pipeline --------------------------------------------
     if args.tile_size > 0:
         print(
             f"[info] Running tiled Slerp interpolation "
@@ -609,7 +842,6 @@ def main() -> None:
             use_fp16=args.fp16,
         )
 
-    # --- Save results ----------------------------------------------------------
     save_image(I_mid, str(out_path))
     print(f"[info] Saved I_mid      → {out_path}")
 

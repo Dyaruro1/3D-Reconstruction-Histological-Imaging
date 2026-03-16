@@ -8,9 +8,9 @@
   "n_channels": 3,
 
   "path": {
-    "root": "c:/Users/danie/OneDrive/Desktop/3D Pathology Thesis/Histo-Diffusion",
-    "pretrained_netG": "c:/Users/danie/OneDrive/Desktop/3D Pathology Thesis/Histo-Diffusion/KAIR/model_zoo/70000_G.pth",
-    "pretrained_netE": "c:/Users/danie/OneDrive/Desktop/3D Pathology Thesis/Histo-Diffusion/KAIR/model_zoo/70000_E.pth",
+    "root": "/kaggle/working/3D-Reconstruction-Histological-Imaging",
+    "pretrained_netG": "/kaggle/working/3D-Reconstruction-Histological-Imaging/KAIR/model_zoo/70000_G.pth",
+    "pretrained_netE": null,
     "pretrained_optimizerG": null
   },
 

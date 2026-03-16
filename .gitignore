@@ -1,19 +1,72 @@
-# Ignorar TODO KAIR recursivamente
-KAIR/**
-
-# Permitir carpetas base
-!KAIR/models/
-!KAIR/model_zoo/
-
-# Volver a ignorar TODO dentro de esas carpetas
-KAIR/models/**
-KAIR/model_zoo/**
-
-# Permitir SOLO archivos específicos
-!KAIR/models/network_swinir.py
-!KAIR/model_zoo/70000_G.pth
-!KAIR/model_zoo/train_swinir_sr_classical_260208_014543.json
-
-# Limpieza extra
+# ══════════════════════════════════════════════════════════════════════════════
+#  GENERAL PYTHON CACHE & ARTIFACTS
+# ══════════════════════════════════════════════════════════════════════════════
 __pycache__/
-*.pyc
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  VIRTUAL ENVIRONMENTS
+# ═══════════════════════════════════════════════════════════════════════════════
+.venv/
+venv/
+env/
+ENV/
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  MODEL WEIGHTS & LARGE BINARIES (store externally / Git LFS)
+# ═══════════════════════════════════════════════════════════════════════════════
+*.pth
+*.pt
+*.ckpt
+*.pkl
+*.safetensors
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  EXPERIMENT OUTPUTS & LOGS
+# ═══════════════════════════════════════════════════════════════════════════════
+experiments/
+results/
+superresolution/
+denoising/
+deblocking/
+swinir_*/
+drunet_*/
+dncnn_*/
+*.log
+logs/
+tb_logger/
+tensorboard/
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  JUPYTER NOTEBOOKS
+# ═══════════════════════════════════════════════════════════════════════════════
+.ipynb_checkpoints/
+*.ipynb
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  IDEs & TEXT EDITORS
+# ═══════════════════════════════════════════════════════════════════════════════
+.vscode/
+.idea/
+*.suo
+*.user
+.vs/
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  OS SPECIFIC FILES
+# ═══════════════════════════════════════════════════════════════════════════════
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
+*.tmp
+*.bak
+*.swp
+~$*

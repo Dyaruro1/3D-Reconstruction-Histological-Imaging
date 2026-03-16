@@ -643,24 +643,30 @@ class SwinIR(nn.Module):
         resi_connection: The convolutional block before residual connection. '1conv'/'3conv'
     """
 
-    def __init__(self, img_size=64, patch_size=1, in_chans=3,
+    def __init__(self, img_size=64, patch_size=1, in_chans=3, out_chans=None,
                  embed_dim=96, depths=[6, 6, 6, 6], num_heads=[6, 6, 6, 6],
                  window_size=7, mlp_ratio=4., qkv_bias=True, qk_scale=None,
                  drop_rate=0., attn_drop_rate=0., drop_path_rate=0.1,
                  norm_layer=nn.LayerNorm, ape=False, patch_norm=True,
                  use_checkpoint=False, upscale=2, img_range=1., upsampler='', resi_connection='1conv',
+                 interpolation=False,
                  **kwargs):
         super(SwinIR, self).__init__()
         num_in_ch = in_chans
-        num_out_ch = in_chans
+        num_out_ch = out_chans if out_chans is not None else in_chans
         num_feat = 64
+        self.num_in_ch = num_in_ch
+        self.num_out_ch = num_out_ch
+        self.interpolation = interpolation
         self.img_range = img_range
-        if in_chans == 3:
+        if num_in_ch == 3 and num_out_ch == 3:
             rgb_mean = (0.4488, 0.4371, 0.4040)
-            self.mean = torch.Tensor(rgb_mean).view(1, 3, 1, 1)
+            self.input_mean = torch.Tensor(rgb_mean).view(1, 3, 1, 1)
+            self.output_mean = torch.Tensor(rgb_mean).view(1, 3, 1, 1)
         else:
-            self.mean = torch.zeros(1, 1, 1, 1)
-        self.upscale = upscale
+            self.input_mean = torch.zeros(1, 1, 1, 1)
+            self.output_mean = torch.zeros(1, 1, 1, 1)
+        self.upscale = 1 if self.interpolation else upscale
         self.upsampler = upsampler
         self.window_size = window_size
 
@@ -737,7 +743,9 @@ class SwinIR(nn.Module):
 
         #####################################################################################################
         ################################ 3, high quality image reconstruction ################################
-        if self.upsampler == 'pixelshuffle':
+        if self.interpolation:
+            self.conv_last = nn.Conv2d(embed_dim, num_out_ch, 3, 1, 1)
+        elif self.upsampler == 'pixelshuffle':
             # for classical SR
             self.conv_before_upsample = nn.Sequential(nn.Conv2d(embed_dim, num_feat, 3, 1, 1),
                                                       nn.LeakyReLU(inplace=True))
@@ -787,6 +795,19 @@ class SwinIR(nn.Module):
         x = F.pad(x, (0, mod_pad_w, 0, mod_pad_h), 'reflect')
         return x
 
+    def prepare_input(self, x_top, x_bottom=None):
+        if x_bottom is None:
+            x = x_top
+        else:
+            if x_top.shape[0] != x_bottom.shape[0] or x_top.shape[2:] != x_bottom.shape[2:]:
+                raise ValueError('Top and bottom slices must share the same batch size and spatial dimensions.')
+            x = torch.cat((x_top, x_bottom), dim=1)
+
+        if x.shape[1] != self.num_in_ch:
+            raise ValueError(f'Expected {self.num_in_ch} input channels, but received {x.shape[1]}.')
+
+        return x
+
     def forward_features(self, x):
         x_size = (x.shape[2], x.shape[3])
         x = self.patch_embed(x)
@@ -802,14 +823,20 @@ class SwinIR(nn.Module):
 
         return x
 
-    def forward(self, x):
+    def forward(self, x_top, x_bottom=None):
+        x = self.prepare_input(x_top, x_bottom)
         H, W = x.shape[2:]
         x = self.check_image_size(x)
 
-        self.mean = self.mean.type_as(x)
-        x = (x - self.mean) * self.img_range
+        self.input_mean = self.input_mean.type_as(x)
+        self.output_mean = self.output_mean.type_as(x)
+        x = (x - self.input_mean) * self.img_range
 
-        if self.upsampler == 'pixelshuffle':
+        if self.interpolation:
+            x_first = self.conv_first(x)
+            res = self.conv_after_body(self.forward_features(x_first)) + x_first
+            x = self.conv_last(res)
+        elif self.upsampler == 'pixelshuffle':
             # for classical SR
             x = self.conv_first(x)
             x = self.conv_after_body(self.forward_features(x)) + x
@@ -834,19 +861,23 @@ class SwinIR(nn.Module):
             res = self.conv_after_body(self.forward_features(x_first)) + x_first
             x = x + self.conv_last(res)
 
-        x = x / self.img_range + self.mean
+        x = x / self.img_range + self.output_mean
 
         return x[:, :, :H*self.upscale, :W*self.upscale]
 
     def flops(self):
         flops = 0
         H, W = self.patches_resolution
-        flops += H * W * 3 * self.embed_dim * 9
+        flops += H * W * self.num_in_ch * self.embed_dim * 9
         flops += self.patch_embed.flops()
         for i, layer in enumerate(self.layers):
             flops += layer.flops()
-        flops += H * W * 3 * self.embed_dim * self.embed_dim
-        flops += self.upsample.flops()
+        flops += H * W * self.embed_dim * self.embed_dim * 9
+        if hasattr(self, 'conv_before_upsample'):
+            flops += H * W * self.embed_dim * 64 * 9
+        if hasattr(self, 'upsample') and hasattr(self.upsample, 'flops'):
+            flops += self.upsample.flops()
+        flops += H * W * self.embed_dim * self.num_out_ch * 9
         return flops
 
 

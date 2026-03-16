@@ -1,0 +1,82 @@
+{
+  "task": "swinir_slice_interpolation",
+  "model": "plain2",
+  "gpu_ids": [0],
+  "dist": false,
+
+  "scale": 1,
+  "n_channels": 3,
+
+  "path": {
+    "root": "c:/Users/danie/OneDrive/Desktop/3D Pathology Thesis/Histo-Diffusion",
+    "pretrained_netG": "c:/Users/danie/OneDrive/Desktop/3D Pathology Thesis/Histo-Diffusion/KAIR/model_zoo/70000_G.pth",
+    "pretrained_netE": "c:/Users/danie/OneDrive/Desktop/3D Pathology Thesis/Histo-Diffusion/KAIR/model_zoo/70000_E.pth",
+    "pretrained_optimizerG": null
+  },
+
+  "datasets": {
+    "train": {
+      "name": "train_dataset",
+      "dataset_type": "swinir_interpolation",
+      "dataroot": "D:/Datasets/PCa_Bx_3Dpathology/C001_B/H&E_Stained_Tiles/H&E False-Colorized XY",
+      "min_gap": 1,
+      "max_gap": 10,
+      "min_index": 0,
+      "max_index": 9000,
+      "random_triplet": true,
+      "dataloader_shuffle": true,
+      "dataloader_num_workers": 4,
+      "dataloader_batch_size": 4
+    },
+    "test": {
+      "name": "test_dataset",
+      "dataset_type": "swinir_interpolation",
+      "dataroot": "D:/Datasets/PCa_Bx_3Dpathology/C001_B/H&E_Stained_Tiles/H&E False-Colorized XY",
+      "min_gap": 1,
+      "max_gap": 10,
+      "min_index": 9001,
+      "max_index": 10256,
+      "random_triplet": false
+    }
+  },
+
+  "netG": {
+    "net_type": "swinir",
+    "upscale": 1,
+    "in_chans": 6,
+    "out_chans": 3,
+    "img_size": 256,
+    "window_size": 8,
+    "img_range": 1.0,
+    "depths": [6, 6, 6, 6, 6, 6],
+    "embed_dim": 180,
+    "num_heads": [6, 6, 6, 6, 6, 6],
+    "mlp_ratio": 2,
+    "upsampler": null,
+    "interpolation": true,
+    "resi_connection": "1conv",
+    "init_type": "default"
+  },
+
+  "train": {
+    "G_lossfn_type": "l2",
+    "G_lossfn_weight": 1.0,
+    "E_decay": 0.999,
+    "G_optimizer_type": "adam",
+    "G_optimizer_lr": 1e-4,
+    "G_optimizer_betas": [0.9, 0.999],
+    "G_optimizer_wd": 0,
+    "G_optimizer_clipgrad": null,
+    "G_optimizer_reuse": true,
+    "G_scheduler_type": "MultiStepLR",
+    "G_scheduler_milestones": [100000, 200000, 300000],
+    "G_scheduler_gamma": 0.5,
+    "G_regularizer_orthstep": null,
+    "G_regularizer_clipstep": null,
+    "G_param_strict": false,
+    "E_param_strict": false,
+    "checkpoint_test": 5000,
+    "checkpoint_save": 5000,
+    "checkpoint_print": 200
+  }
+}

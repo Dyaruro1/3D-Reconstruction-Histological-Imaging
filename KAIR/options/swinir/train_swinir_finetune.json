@@ -18,7 +18,7 @@
     "train": {
       "name": "train_dataset",
       "dataset_type": "swinir_interpolation",
-      "dataroot": "D:/Datasets/PCa_Bx_3Dpathology/C001_B/H&E_Stained_Tiles/H&E False-Colorized XY",
+      "dataroot": "/kaggle/input/datasets/danieleyaruroc/he-stained-c001b-xy/HE False-Colorized XY",
       "min_gap": 1,
       "max_gap": 10,
       "min_index": 0,
@@ -31,7 +31,7 @@
     "test": {
       "name": "test_dataset",
       "dataset_type": "swinir_interpolation",
-      "dataroot": "D:/Datasets/PCa_Bx_3Dpathology/C001_B/H&E_Stained_Tiles/H&E False-Colorized XY",
+      "dataroot": "/kaggle/input/datasets/danieleyaruroc/he-stained-c001b-xy/HE False-Colorized XY",
       "min_gap": 1,
       "max_gap": 10,
       "min_index": 9001,

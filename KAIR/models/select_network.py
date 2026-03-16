@@ -199,6 +199,7 @@ def define_G(opt):
                    embed_dim=opt_net['embed_dim'],
                    num_heads=opt_net['num_heads'],
                    mlp_ratio=opt_net['mlp_ratio'],
+                   use_checkpoint=opt_net.get('use_checkpoint', False),
                    upsampler=opt_net['upsampler'],
                    resi_connection=opt_net['resi_connection'],
                    interpolation=opt_net.get('interpolation', False))

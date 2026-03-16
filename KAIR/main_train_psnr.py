@@ -46,6 +46,11 @@ def main(json_path='options/train_msrresnet_psnr.json'):
     opt = option.parse(parser.parse_args().opt, is_train=True)
     opt['dist'] = parser.parse_args().dist
 
+    cuda_alloc_conf = opt.get('train', {}).get('cuda_alloc_conf')
+    if cuda_alloc_conf:
+        os.environ['PYTORCH_CUDA_ALLOC_CONF'] = str(cuda_alloc_conf)
+        print('Using PYTORCH_CUDA_ALLOC_CONF={}'.format(os.environ['PYTORCH_CUDA_ALLOC_CONF']))
+
     # ----------------------------------------
     # distributed settings
     # ----------------------------------------

@@ -21,6 +21,12 @@ class ModelPlain(ModelBase):
         # define network
         # ------------------------------------
         self.opt_train = self.opt['train']    # training option
+        requested_amp = bool(self.opt_train.get('use_amp', False))
+        self.use_amp = requested_amp and torch.cuda.is_available()
+        if requested_amp and not self.use_amp:
+            print('AMP was requested but CUDA is unavailable; training will run in FP32.')
+        self.scaler = torch.cuda.amp.GradScaler(enabled=self.use_amp)
+
         self.netG = define_G(opt)
         self.netG = self.model_to_device(self.netG)
         if self.opt_train['E_decay'] > 0:
@@ -161,10 +167,15 @@ class ModelPlain(ModelBase):
     # update parameters and get loss
     # ----------------------------------------
     def optimize_parameters(self, current_step):
-        self.G_optimizer.zero_grad()
-        self.netG_forward()
-        G_loss = self.G_lossfn_weight * self.G_lossfn(self.E, self.H)
-        G_loss.backward()
+        self.G_optimizer.zero_grad(set_to_none=True)
+        with torch.cuda.amp.autocast(enabled=self.use_amp):
+            self.netG_forward()
+            G_loss = self.G_lossfn_weight * self.G_lossfn(self.E, self.H)
+
+        if self.use_amp:
+            self.scaler.scale(G_loss).backward()
+        else:
+            G_loss.backward()
 
         # ------------------------------------
         # clip_grad
@@ -172,9 +183,15 @@ class ModelPlain(ModelBase):
         # `clip_grad_norm` helps prevent the exploding gradient problem.
         G_optimizer_clipgrad = self.opt_train['G_optimizer_clipgrad'] if self.opt_train['G_optimizer_clipgrad'] else 0
         if G_optimizer_clipgrad > 0:
+            if self.use_amp:
+                self.scaler.unscale_(self.G_optimizer)
             torch.nn.utils.clip_grad_norm_(self.parameters(), max_norm=self.opt_train['G_optimizer_clipgrad'], norm_type=2)
 
-        self.G_optimizer.step()
+        if self.use_amp:
+            self.scaler.step(self.G_optimizer)
+            self.scaler.update()
+        else:
+            self.G_optimizer.step()
 
         # ------------------------------------
         # regularizer
@@ -198,7 +215,8 @@ class ModelPlain(ModelBase):
     def test(self):
         self.netG.eval()
         with torch.no_grad():
-            self.netG_forward()
+            with torch.cuda.amp.autocast(enabled=self.use_amp):
+                self.netG_forward()
         self.netG.train()
 
     # ----------------------------------------
@@ -207,7 +225,8 @@ class ModelPlain(ModelBase):
     def testx8(self):
         self.netG.eval()
         with torch.no_grad():
-            self.E = test_mode(self.netG, self.L, mode=3, sf=self.opt['scale'], modulo=1)
+            with torch.cuda.amp.autocast(enabled=self.use_amp):
+                self.E = test_mode(self.netG, self.L, mode=3, sf=self.opt['scale'], modulo=1)
         self.netG.train()
 
     # ----------------------------------------

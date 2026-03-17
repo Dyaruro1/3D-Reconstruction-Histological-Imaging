@@ -44,12 +44,21 @@ class ModelPlain(ModelBase):
     # ----------------------------------------
     def init_train(self):
         self.load()                           # load model
+        self._assert_finite_parameters(self.netG, 'netG')
+        if self.opt_train['E_decay'] > 0:
+            self._assert_finite_parameters(self.netE, 'netE')
         self.netG.train()                     # set training mode,for BN
         self.define_loss()                    # define loss
         self.define_optimizer()               # define optimizer
         self.load_optimizers()                # load optimizer
         self.define_scheduler()               # define scheduler
         self.log_dict = OrderedDict()         # log
+
+    @staticmethod
+    def _assert_finite_parameters(module, module_name):
+        for name, tensor in module.state_dict().items():
+            if not torch.isfinite(tensor).all():
+                raise FloatingPointError('Loaded {} has non-finite parameter: {}'.format(module_name, name))
 
     # ----------------------------------------
     # load pre-trained G model
@@ -170,7 +179,12 @@ class ModelPlain(ModelBase):
         self.G_optimizer.zero_grad(set_to_none=True)
         with torch.cuda.amp.autocast(enabled=self.use_amp):
             self.netG_forward()
+            if not torch.isfinite(self.E).all():
+                raise FloatingPointError('Non-finite generator output detected at iter {}.'.format(current_step))
             G_loss = self.G_lossfn_weight * self.G_lossfn(self.E, self.H)
+
+        if not torch.isfinite(G_loss):
+            raise FloatingPointError('Non-finite loss detected at iter {}: {}'.format(current_step, G_loss.item()))
 
         if self.use_amp:
             self.scaler.scale(G_loss).backward()

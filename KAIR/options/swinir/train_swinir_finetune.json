@@ -1,5 +1,5 @@
 {
-  "task": "swinir_slice_interpolation",
+  "task": "swinir_slice_interpolation_nanfix",
   "model": "plain2",
   "gpu_ids": [0],
   "dist": false,
@@ -70,12 +70,12 @@
     "G_lossfn_weight": 1.0,
     "E_decay": 0.999,
     "G_optimizer_type": "adam",
-    "G_optimizer_lr": 1e-4,
+    "G_optimizer_lr": 5e-5,
     "G_optimizer_betas": [0.9, 0.999],
     "G_optimizer_wd": 0,
-    "G_optimizer_clipgrad": null,
+    "G_optimizer_clipgrad": 1.0,
     "G_optimizer_reuse": true,
-    "use_amp": true,
+    "use_amp": false,
     "cuda_alloc_conf": "expandable_segments:True",
     "G_scheduler_type": "MultiStepLR",
     "G_scheduler_milestones": [100000, 200000, 300000],
@@ -84,8 +84,8 @@
     "G_regularizer_clipstep": null,
     "G_param_strict": false,
     "E_param_strict": false,
-    "checkpoint_test": 5000,
-    "checkpoint_save": 5000,
+    "checkpoint_test": 2000,
+    "checkpoint_save": 500,
     "checkpoint_print": 200
   }
 }

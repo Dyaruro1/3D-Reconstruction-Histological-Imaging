@@ -76,7 +76,7 @@
     "G_optimizer_clipgrad": 1.0,
     "G_optimizer_reuse": true,
     "use_amp": false,
-    "cuda_alloc_conf": "expandable_segments:True",
+    "alloc_conf": "expandable_segments:True",
     "G_scheduler_type": "MultiStepLR",
     "G_scheduler_milestones": [100000, 200000, 300000],
     "G_scheduler_gamma": 0.5,

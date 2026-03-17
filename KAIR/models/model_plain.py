@@ -199,7 +199,7 @@ class ModelPlain(ModelBase):
         if G_optimizer_clipgrad > 0:
             if self.use_amp:
                 self.scaler.unscale_(self.G_optimizer)
-            torch.nn.utils.clip_grad_norm_(self.parameters(), max_norm=self.opt_train['G_optimizer_clipgrad'], norm_type=2)
+            torch.nn.utils.clip_grad_norm_(self.netG.parameters(), max_norm=self.opt_train['G_optimizer_clipgrad'], norm_type=2)
 
         if self.use_amp:
             self.scaler.step(self.G_optimizer)

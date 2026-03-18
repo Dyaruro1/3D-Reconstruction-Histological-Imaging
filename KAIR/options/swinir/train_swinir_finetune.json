@@ -9,6 +9,7 @@
 
   "path": {
     "root": "/kaggle/working/3D-Reconstruction-Histological-Imaging",
+    "resume_models": "/kaggle/input/models/danieleyaruroc/swinir-interpolation/pytorch/default/1",
     "pretrained_netG": "/kaggle/working/3D-Reconstruction-Histological-Imaging/KAIR/model_zoo/70000_G.pth",
     "pretrained_netE": null,
     "pretrained_optimizerG": null
@@ -86,6 +87,7 @@
     "E_param_strict": false,
     "checkpoint_test": 2000,
     "checkpoint_save": 500,
-    "checkpoint_print": 200
+    "checkpoint_print": 200,
+    "checkpoint_keep_only_latest": true
   }
 }

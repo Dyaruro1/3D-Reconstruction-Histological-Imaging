@@ -51,6 +51,7 @@ class SwinIRInterpolationDataset(data.Dataset):
         self.max_index = int(opt.get('max_index', 10256))
         self.random_triplet = bool(opt.get('random_triplet', True))
         self.dataset_length = int(opt.get('dataset_length', 0))
+        self.gap_sampling = str(opt.get('gap_sampling', 'uniform')).lower()
 
         self.normalize = bool(opt.get('normalize', False))
         norm_mean = opt.get('normalize_mean', [0.5] * self.n_channels)
@@ -78,9 +79,27 @@ class SwinIRInterpolationDataset(data.Dataset):
                 )
             )
 
+        self.triplets_by_gap = {}
+        for triplet in self.valid_triplets:
+            gap_value = int(triplet[3])
+            self.triplets_by_gap.setdefault(gap_value, []).append(triplet)
+
+        self.available_gaps = np.array(sorted(self.triplets_by_gap.keys()), dtype=np.int64)
+        if self.available_gaps.size == 0:
+            raise ValueError('No available gaps were indexed from valid triplets.')
+
+        if self.gap_sampling == 'weighted':
+            # Harder large-gap samples are up-weighted to improve long-range interpolation quality.
+            weights = self.available_gaps.astype(np.float64)
+            self.gap_probs = (weights / weights.sum()).astype(np.float64)
+        elif self.gap_sampling in ('uniform', 'random'):
+            self.gap_probs = None
+        else:
+            raise ValueError('Unsupported gap_sampling mode: {}. Use "uniform" or "weighted".'.format(self.gap_sampling))
+
         print(
-            'SwinIRInterpolationDataset loaded: {} slices, {} valid triplets, patch_size={}, tissue_aware={}.'
-            .format(len(self.slice_indices), len(self.valid_triplets), self.patch_size, self.tissue_aware)
+            'SwinIRInterpolationDataset loaded: {} slices, {} valid triplets, patch_size={}, tissue_aware={}, gap_sampling={}.'
+            .format(len(self.slice_indices), len(self.valid_triplets), self.patch_size, self.tissue_aware, self.gap_sampling)
         )
 
     @staticmethod
@@ -199,7 +218,11 @@ class SwinIRInterpolationDataset(data.Dataset):
 
     def __getitem__(self, index):
         if self.random_triplet:
-            i, j, k, h = random.choice(self.valid_triplets)
+            if self.gap_probs is not None:
+                sampled_gap = int(np.random.choice(self.available_gaps, p=self.gap_probs))
+                i, j, k, h = random.choice(self.triplets_by_gap[sampled_gap])
+            else:
+                i, j, k, h = random.choice(self.valid_triplets)
         else:
             i, j, k, h = self.valid_triplets[index % len(self.valid_triplets)]
 

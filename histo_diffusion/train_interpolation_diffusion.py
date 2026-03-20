@@ -308,14 +308,14 @@ class HistoInterpolationDataModule(L.LightningDataModule):
 
 class InterpolationDiffusionModule(HistoDiffusionModule):
     """
-    Stage-2 interpolation training module.
+        Interpolation training module.
 
-    Differences vs SR training:
-      1) Encodes top/bottom/mid_gt with VAE.
-      2) Adds shared noise epsilon at timestep t to top and bottom latents.
-      3) Applies Slerp to get z_mid,t from noisy top/bottom.
-      4) Conditions ControlNet with c_RM_mid from SwinIR prior.
-      5) Trains only ControlNet with epsilon prediction loss.
+        Pipeline:
+            1) Encodes top/bottom/mid_gt with VAE.
+            2) Adds shared noise epsilon at timestep t to top and bottom latents.
+            3) Applies Slerp to get z_mid,t from noisy top/bottom.
+            4) Conditions ControlNet with c_RM_mid from SwinIR prior.
+            5) Trains only ControlNet with epsilon prediction loss.
 
     UNet, VAE, text encoder, and SwinIR are frozen.
     """

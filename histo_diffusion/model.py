@@ -47,9 +47,8 @@ def _zero_module(module):
 
 def load_swinir(checkpoint_path):
     """
-    Load pretrained SwinIR model for Stage 1 restoration (IRM generation).
-    SwinIR upscales low-resolution histology images by 4x.
-    Model is frozen and used only for generating IRM condition.
+    Load pretrained SwinIR model used as IRM prior generator.
+    The model is frozen and only used to produce conditioning signals.
     """
     kair_root = os.environ.get("KAIR_ROOT", "")
     if not kair_root:
@@ -223,13 +222,12 @@ class IRControlNet(nn.Module):
 
 class HistoDiffusionModule(L.LightningModule):
     """
-    Main training module implementing the two-branch ControlNet architecture.
-    
-    Architecture:
-    1. Fixed Branch: Pretrained VAE + UNet from Stable Diffusion 2.1 (frozen)
-    2. Trainable Branch: IRControlNet (Fcond) - copy of UNet encoder + middle block
-    3. Condition: cRM = VAE.encode(IRM) where IRM = SwinIR(LR)
-    4. Loss: MSE between real noise ε and predicted noise εθ
+    Shared interpolation backbone implementing the two-branch ControlNet setup.
+
+    This module owns the frozen diffusion components (VAE, UNet, text encoder,
+    scheduler), the frozen SwinIR prior, and the trainable IRControlNet branch.
+    Interpolation-specific train/infer logic is defined in
+    train_interpolation_diffusion.py.
     """
     def __init__(self, model_id, swinir_ckpt, lr=1e-4):
         super().__init__()
@@ -303,91 +301,3 @@ class HistoDiffusionModule(L.LightningModule):
         # Use posterior mode for lower variance and better numerical stability at training start.
         latents = posterior.mode()
         return latents * self.vae.config.scaling_factor  # Scale latents
-
-    def _compute_diffusion_loss(self, batch, stage="train"):
-        """
-        Shared loss computation for train/validation.
-
-        Pipeline:
-        1. Generate IRM from low-res input using SwinIR (frozen)
-        2. Encode both HR and IRM to latent space using VAE (frozen)
-        3. Add noise to HR latent to get noisy latent zt
-        4. Concatenate zt with condition cRM
-        5. Forward through ControlNet to get control signals
-        6. Forward through UNet with control signals to predict noise
-        7. Compute MSE loss between predicted and actual noise
-        """
-        lr = batch["lr"]  # Low-resolution input image
-        hr = batch["hr"]  # High-resolution ground truth image
-
-        # STAGE 1: Generate restored image IRM using pretrained SwinIR (frozen)
-        with torch.no_grad():
-            irm = self.swinir(lr)
-            irm = irm.clamp(0.0, 1.0)  # Ensure output is in valid range
-        self._assert_finite("irm", irm)
-
-        # Apply Rule of 64: Pad images to ensure dimensions are multiples of 64
-        # This ensures VAE latents are multiples of 8 (compression ratio 8:1)
-        hr, pad = _pad_to_multiple(hr, 64)
-        irm, _ = _pad_to_multiple(irm, 64)
-
-        # STAGE 2: Encode images to latent space using VAE (frozen)
-        with torch.no_grad():
-            hr_latent = self._encode_vae(hr)      # Ground truth latent
-            c_rm = self._encode_vae(irm)          # Condition latent cRM = E(IRM)
-        self._assert_finite("hr_latent", hr_latent)
-        self._assert_finite("c_rm", c_rm)
-
-        # STAGE 3: Add noise to ground truth latent (forward diffusion process)
-        noise = torch.randn_like(hr_latent)  # Sample Gaussian noise ε
-        bsz = hr_latent.shape[0]
-        # Sample random timesteps t from [0, num_train_timesteps)
-        timesteps = torch.randint(
-            0, self.noise_scheduler.config.num_train_timesteps, (bsz,), device=hr_latent.device
-        ).long()
-        # Apply noise according to noise schedule: zt = sqrt(αt) * z0 + sqrt(1-αt) * ε
-        noisy_latents = self.noise_scheduler.add_noise(hr_latent, noise, timesteps)
-        self._assert_finite("noisy_latents", noisy_latents)
-
-        # STAGE 4: Concatenate noisy latent with condition latent
-        # zt' = cat(zt, cRM) along channel dimension: [B, 4, H, W] + [B, 4, H, W] = [B, 8, H, W]
-        concat_latents = torch.cat([noisy_latents, c_rm], dim=1)
-        
-        # Prepare empty text conditioning (required by UNet architecture)
-        cond = self.empty_prompt_embeds.to(hr_latent.device).repeat(bsz, 1, 1)
-
-        # STAGE 5: Forward through ControlNet (trainable branch)
-        # Returns control signals for skip connections and middle block
-        control_down, control_mid = self.controlnet(concat_latents, timesteps, cond)
-
-        # STAGE 6: Forward through UNet (fixed branch) with control signals
-        # Control signals are added to UNet features via + operation
-        noise_pred = self.unet(
-            noisy_latents,  # Only pass noisy latent to UNet (not concatenated)
-            timesteps,
-            encoder_hidden_states=cond,
-            down_block_additional_residuals=control_down,  # Inject control to skip connections
-            mid_block_additional_residual=control_mid,     # Inject control to middle block
-        ).sample
-        self._assert_finite("noise_pred", noise_pred)
-
-        # STAGE 7: Compute LCDM loss - MSE between predicted and actual noise
-        # Loss = E[||ε - εθ(zt, c, t, cRM)||²]
-        loss = F.mse_loss(noise_pred, noise)
-        self._assert_finite(f"{stage}_loss", loss)
-
-        return loss
-
-    def training_step(self, batch, batch_idx):
-        """Single training step implementing the LCDM loss function."""
-        loss = self._compute_diffusion_loss(batch, stage="train")
-        bsz = batch["hr"].shape[0]
-        self.log("train/loss", loss, prog_bar=True, on_step=True, on_epoch=True, batch_size=bsz)
-        return loss
-
-    def validation_step(self, batch, batch_idx):
-        """Validation step on held-out data."""
-        loss = self._compute_diffusion_loss(batch, stage="val")
-        bsz = batch["hr"].shape[0]
-        self.log("val/loss", loss, prog_bar=True, on_step=False, on_epoch=True, batch_size=bsz)
-        return loss

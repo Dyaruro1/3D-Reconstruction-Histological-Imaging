@@ -3,6 +3,7 @@ import glob
 import math
 import argparse
 import random
+from collections import defaultdict
 import numpy as np
 import logging
 from torch.utils.data import DataLoader
@@ -312,6 +313,7 @@ def main(json_path='options/train_msrresnet_psnr.json'):
 
                 avg_psnr = 0.0
                 idx = 0
+                psnr_by_gap = defaultdict(list)
 
                 for test_data in test_loader:
                     idx += 1
@@ -356,11 +358,21 @@ def main(json_path='options/train_msrresnet_psnr.json'):
                         logger.info('{:->4d}--> {:>10s} | {:<4.2f}dB'.format(idx, image_name_ext, current_psnr))
 
                     avg_psnr += current_psnr
+                    if gap is not None:
+                        psnr_by_gap[int(gap)].append(float(current_psnr))
 
                 avg_psnr = avg_psnr / idx
 
                 # testing log
                 logger.info('<epoch:{:3d}, iter:{:8,d}, Average PSNR : {:<.2f}dB\n'.format(epoch, current_step, avg_psnr))
+
+                if len(psnr_by_gap) > 0:
+                    logger.info('Per-gap PSNR summary:')
+                    for g in sorted(psnr_by_gap.keys()):
+                        values = psnr_by_gap[g]
+                        avg_gap_psnr = sum(values) / len(values)
+                        status = 'OK' if avg_gap_psnr >= 26 else ('WARN' if avg_gap_psnr >= 24 else 'LOW')
+                        logger.info('  gap={:2d} avg PSNR={:.2f}dB [{}]'.format(g, avg_gap_psnr, status))
 
 if __name__ == '__main__':
     main()

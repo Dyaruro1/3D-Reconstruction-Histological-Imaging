@@ -24,6 +24,19 @@ except ImportError:
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 
 
+def _require_arg(value: str | None, arg_name: str, env_name: str) -> str:
+    """Resolve path-like argument from CLI or env var, else raise a clear error."""
+    if value:
+        return value
+    env_value = os.environ.get(env_name)
+    if env_value:
+        return env_value
+    raise ValueError(
+        f"Missing required argument {arg_name}. "
+        f"Provide {arg_name} or set environment variable {env_name}."
+    )
+
+
 def parse_gap_spec(gap_spec: str) -> List[int]:
     """
     Parse gap specification like:
@@ -606,6 +619,13 @@ def did_recursive_fill(
 
 
 def run_train(args) -> None:
+    if args.kair_root:
+        os.environ["KAIR_ROOT"] = args.kair_root
+
+    args.train_root = _require_arg(args.train_root, "--train_root", "HISTO_TRAIN_ROOT")
+    args.val_root = _require_arg(args.val_root, "--val_root", "HISTO_VAL_ROOT")
+    args.swinir_ckpt = _require_arg(args.swinir_ckpt, "--swinir_ckpt", "HISTO_SWINIR_CKPT")
+
     L.seed_everything(args.seed, workers=True)
 
     dm = HistoInterpolationDataModule(
@@ -660,6 +680,12 @@ def run_train(args) -> None:
 
 
 def run_did_infer(args) -> None:
+    if args.kair_root:
+        os.environ["KAIR_ROOT"] = args.kair_root
+
+    args.checkpoint = _require_arg(args.checkpoint, "--checkpoint", "HISTO_INTERP_CHECKPOINT")
+    args.swinir_ckpt = _require_arg(args.swinir_ckpt, "--swinir_ckpt", "HISTO_SWINIR_CKPT")
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     model = InterpolationDiffusionModule(
@@ -720,10 +746,20 @@ def build_parser() -> argparse.ArgumentParser:
     # TRAIN
     # -----------------------------
     p_train = sub.add_parser("train", help="Train interpolation ControlNet (UNet frozen)")
-    p_train.add_argument("--train_root", type=str, required=True)
-    p_train.add_argument("--val_root", type=str, required=True)
-    p_train.add_argument("--swinir_ckpt", type=str, required=True)
-    p_train.add_argument("--model_id", type=str, default="sd2-community/stable-diffusion-2-1")
+    p_train.add_argument("--train_root", type=str, default=os.environ.get("HISTO_TRAIN_ROOT"))
+    p_train.add_argument("--val_root", type=str, default=os.environ.get("HISTO_VAL_ROOT"))
+    p_train.add_argument("--swinir_ckpt", type=str, default=os.environ.get("HISTO_SWINIR_CKPT"))
+    p_train.add_argument(
+        "--model_id",
+        type=str,
+        default=os.environ.get("HISTO_MODEL_ID", "sd2-community/stable-diffusion-2-1"),
+    )
+    p_train.add_argument(
+        "--kair_root",
+        type=str,
+        default=os.environ.get("KAIR_ROOT"),
+        help="Ruta de KAIR (si se pasa, sobreescribe KAIR_ROOT en runtime).",
+    )
     p_train.add_argument(
         "--vae_path",
         type=str,
@@ -786,9 +822,19 @@ def build_parser() -> argparse.ArgumentParser:
     # DID INFERENCE
     # -----------------------------
     p_did = sub.add_parser("infer_did", help="Recursive DID interpolation between endpoint slices")
-    p_did.add_argument("--checkpoint", type=str, required=True)
-    p_did.add_argument("--swinir_ckpt", type=str, required=True)
-    p_did.add_argument("--model_id", type=str, default="sd2-community/stable-diffusion-2-1")
+    p_did.add_argument("--checkpoint", type=str, default=os.environ.get("HISTO_INTERP_CHECKPOINT"))
+    p_did.add_argument("--swinir_ckpt", type=str, default=os.environ.get("HISTO_SWINIR_CKPT"))
+    p_did.add_argument(
+        "--model_id",
+        type=str,
+        default=os.environ.get("HISTO_MODEL_ID", "sd2-community/stable-diffusion-2-1"),
+    )
+    p_did.add_argument(
+        "--kair_root",
+        type=str,
+        default=os.environ.get("KAIR_ROOT"),
+        help="Ruta de KAIR (si se pasa, sobreescribe KAIR_ROOT en runtime).",
+    )
     p_did.add_argument(
         "--vae_path",
         type=str,

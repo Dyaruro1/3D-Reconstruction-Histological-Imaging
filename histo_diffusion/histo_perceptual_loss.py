@@ -33,6 +33,7 @@ USO:
 """
 
 import argparse
+import os
 import random
 import logging
 import datetime
@@ -576,11 +577,19 @@ def parse_args():
     p = argparse.ArgumentParser(
         description="Entrenar encoder perceptual H&E con SimCLR")
 
+    default_data_dir = os.environ.get(
+        "HISTO_DATA_DIR",
+        "/teamspace/lightning_storage/dataset/HE False-Colorized XY",
+    )
+    default_encoder_out = os.environ.get(
+        "HISTO_ENCODER_CKPT",
+        "./checkpoints/histo_encoder.pt",
+    )
+
     p.add_argument("--data_dir", type=str,
-                   default="/teamspace/lightning_storage/C001B_stained/"
-                           "HE False-Colorized XY/")
+                   default=default_data_dir)
     p.add_argument("--encoder_out", type=str,
-                   default="./checkpoints/histo_encoder.pt")
+                   default=default_encoder_out)
     p.add_argument("--crop_size",   type=int,   default=224)
     p.add_argument("--batch_size",  type=int,   default=64,
                    help="Bajar a 32 si hay OOM en GPU consumer")

@@ -17,13 +17,20 @@ Uso:
     python finetune_vae_histology.py \
         --data_dir "/teamspace/lightning_storage/C001B_stained/HE False-Colorized XY/" \
         --output_dir "./checkpoints/vae_histo" \
-    --histo_encoder_ckpt "./checkpoints/histo_encoder.pt" \
+        --histo_encoder_ckpt "./checkpoints/histo_encoder.pt" \
         --max_steps 10000 \
         --batch_size 2 \
         --lr 1e-5
+
+Variables de entorno opcionales (para alternar Lightning/Kaggle sin tocar código):
+    HISTO_DATA_DIR
+    HISTO_VAE_OUTPUT_DIR
+    HISTO_VAE_MODEL_ID
+    HISTO_ENCODER_CKPT
 """
 
 import argparse
+import os
 import random
 import math
 from pathlib import Path
@@ -536,16 +543,32 @@ def parse_args():
     p = argparse.ArgumentParser(
         description="Fine-tuning del VAE de SD2.1 para histología prostática")
 
+    default_data_dir = os.environ.get(
+        "HISTO_DATA_DIR",
+        "/teamspace/lightning_storage/dataset/HE False-Colorized XY",
+    )
+    default_output_dir = os.environ.get(
+        "HISTO_VAE_OUTPUT_DIR",
+        "./checkpoints/vae_histo",
+    )
+    default_model_id = os.environ.get(
+        "HISTO_VAE_MODEL_ID",
+        "stabilityai/sd-vae-ft-mse",
+    )
+    default_encoder_ckpt = os.environ.get(
+        "HISTO_ENCODER_CKPT",
+        "./checkpoints/histo_encoder.pt",
+    )
+
     # Paths
     p.add_argument("--data_dir", type=str,
-                   default="/teamspace/lightning_storage/C001B_stained/"
-                           "HE False-Colorized XY/",
+                   default=default_data_dir,
                    help="Carpeta con los .tiff del z-stack")
     p.add_argument("--output_dir", type=str,
-                   default="./checkpoints/vae_histo",
+                   default=default_output_dir,
                    help="Dónde guardar checkpoints")
     p.add_argument("--model_id", type=str,
-                   default="stabilityai/sd-vae-ft-mse",
+                   default=default_model_id,
                    help="VAE publico sin autenticacion. Alternativa: stabilityai/sd-vae-ft-ema")
 
     # Hiperparámetros
@@ -556,7 +579,7 @@ def parse_args():
     p.add_argument("--max_steps",   type=int,   default=10_000)
 
     p.add_argument("--histo_encoder_ckpt", type=str,
-                   default="./checkpoints/histo_encoder.pt",
+                   default=default_encoder_ckpt,
                    help="Checkpoint .pt generado por histo_perceptual_loss.py")
     p.add_argument("--histo_w_fine", type=float, default=0.4,
                    help="Peso de features finas (layer2) en HistoPerceptualLoss")

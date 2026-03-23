@@ -108,13 +108,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--input_dir",
         type=str,
-        required=True,
+        default=os.environ.get("HISTO_DATA_DIR"),
         help="Directory containing all slice images (e.g., /teamspace/.../HE False-Colorized XY).",
     )
     parser.add_argument(
         "--output_root",
         type=str,
-        default="./prepared_interpolation_data",
+        default=os.environ.get("HISTO_SPLIT_ROOT", "./prepared_interpolation_data"),
         help="Output root directory where train/ and val/ folders are created.",
     )
     parser.add_argument(
@@ -169,6 +169,11 @@ def main() -> None:
     train_dir = output_root / args.train_name
     val_dir = output_root / args.val_name
     manifest_path = output_root / "split_manifest.csv"
+
+    if not args.input_dir:
+        raise ValueError(
+            "Missing --input_dir. Provide --input_dir or set HISTO_DATA_DIR."
+        )
 
     if not input_dir.is_dir():
         raise FileNotFoundError(f"Input directory not found: {input_dir}")

@@ -48,6 +48,18 @@ from PIL import Image
 from model import HistoDiffusionModule, _pad_to_multiple, _unpad
 
 
+def _require_arg(value: str | None, arg_name: str, env_name: str) -> str:
+    if value:
+        return value
+    env_value = os.environ.get(env_name)
+    if env_value:
+        return env_value
+    raise ValueError(
+        f"Missing required argument {arg_name}. "
+        f"Provide {arg_name} or set environment variable {env_name}."
+    )
+
+
 def _clear_cuda_cache() -> None:
     """Release cached CUDA blocks to reduce allocator fragmentation."""
     if torch.cuda.is_available():
@@ -697,17 +709,21 @@ def main() -> None:
     )
 
     parser.add_argument(
-        "--checkpoint", type=str, required=True,
+        "--checkpoint", type=str, default=os.environ.get("HISTO_INTERP_CHECKPOINT"),
         help="Path to the Histo-Diffusion .ckpt checkpoint file.",
     )
     parser.add_argument(
-        "--swinir_ckpt", type=str, required=True,
+        "--swinir_ckpt", type=str, default=os.environ.get("HISTO_SWINIR_CKPT"),
         help="Path to the pretrained SwinIR weights (.pth).",
     )
     parser.add_argument(
         "--model_id", type=str,
-        default="sd2-community/stable-diffusion-2-1",
+        default=os.environ.get("HISTO_MODEL_ID", "sd2-community/stable-diffusion-2-1"),
         help="HuggingFace model ID for Stable Diffusion 2.1 (default: sd2-community/stable-diffusion-2-1).",
+    )
+    parser.add_argument(
+        "--kair_root", type=str, default=os.environ.get("KAIR_ROOT"),
+        help="Ruta KAIR (si se pasa, sobreescribe KAIR_ROOT en runtime).",
     )
     parser.add_argument(
         "--steps", type=int, default=50,
@@ -760,6 +776,11 @@ def main() -> None:
         raise ValueError("Inference must use exactly 50 DDPM steps (--steps 50).")
     if not (0.0 <= args.alpha <= 1.0):
         raise ValueError(f"--alpha must be in [0, 1]; got {args.alpha}.")
+    args.checkpoint = _require_arg(args.checkpoint, "--checkpoint", "HISTO_INTERP_CHECKPOINT")
+    args.swinir_ckpt = _require_arg(args.swinir_ckpt, "--swinir_ckpt", "HISTO_SWINIR_CKPT")
+    if args.kair_root:
+        os.environ["KAIR_ROOT"] = args.kair_root
+
     if not os.path.isfile(args.checkpoint):
         raise FileNotFoundError(f"checkpoint not found: {args.checkpoint}")
     if not os.path.isfile(args.swinir_ckpt):

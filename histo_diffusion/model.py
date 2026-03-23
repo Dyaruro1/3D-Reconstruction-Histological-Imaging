@@ -89,6 +89,9 @@ def load_swinir(checkpoint_path):
             f"Invalid SwinIR checkpoint (missing conv_first.weight): {checkpoint_path}"
         )
 
+    conv_last = state_dict.get("conv_last.weight")
+    out_chans = int(conv_last.shape[0]) if conv_last is not None else None
+
     in_chans = int(conv_first.shape[1])
     embed_dim = int(conv_first.shape[0])
     has_sr_head = (
@@ -113,6 +116,7 @@ def load_swinir(checkpoint_path):
             model = SwinIR(
                 upscale=cfg["upscale"],
                 in_chans=in_chans,
+                out_chans=out_chans,
                 img_size=64,
                 window_size=8,
                 img_range=1.0,
@@ -141,7 +145,7 @@ def load_swinir(checkpoint_path):
 
             print(
                 f"[SwinIR] loaded ckpt={checkpoint_path} "
-                f"in_chans={in_chans} embed_dim={embed_dim} "
+                f"in_chans={in_chans} out_chans={out_chans} embed_dim={embed_dim} "
                 f"upsampler='{cfg['upsampler']}' upscale={cfg['upscale']}"
             )
             break

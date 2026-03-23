@@ -17,6 +17,7 @@ Uso:
     python finetune_vae_histology.py \
         --data_dir "/teamspace/lightning_storage/C001B_stained/HE False-Colorized XY/" \
         --output_dir "./checkpoints/vae_histo" \
+    --histo_encoder_ckpt "./checkpoints/histo_encoder.pt" \
         --max_steps 10000 \
         --batch_size 2 \
         --lr 1e-5
@@ -29,13 +30,17 @@ from pathlib import Path
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import Dataset, DataLoader, random_split
-from torchvision import transforms, models
+from torch.utils.data import Dataset, DataLoader
+from torchvision import transforms
 from diffusers import AutoencoderKL
 from PIL import Image
 from tqdm import tqdm
+
+try:
+    from .histo_perceptual_loss import HistoPerceptualLoss
+except ImportError:
+    from histo_perceptual_loss import HistoPerceptualLoss
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -199,65 +204,6 @@ class ZStackDataset(Dataset):
         return crop
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# 2. PÉRDIDAS
-# ══════════════════════════════════════════════════════════════════════════════
-
-class PerceptualLoss(nn.Module):
-    """
-    Pérdida perceptual con VGG16 preentrenado.
-
-    Por qué es crítica para histología:
-        - MSE en píxeles castiga igual bordes de glándulas que fondo vacío
-        - Las features de VGG relu2_2 y relu3_3 capturan texturas finas
-          (núcleos, membrana basal, estroma) que son diagnósticamente relevantes
-        - Mejora la nitidez de la reconstrucción vs MSE puro
-
-    Las features se extraen en float32 independientemente de la precisión
-    del VAE para evitar inestabilidad numérica en la pérdida.
-    """
-
-    def __init__(self):
-        super().__init__()
-        vgg = models.vgg16(weights=models.VGG16_Weights.DEFAULT).features
-
-        # relu2_2 → texturas finas (núcleos, bordes glandulares)
-        self.slice1 = nn.Sequential(*list(vgg)[:9]).eval()
-        # relu3_3 → estructuras de nivel medio (lúmenes, patrón glandular)
-        self.slice2 = nn.Sequential(*list(vgg)[9:16]).eval()
-
-        for p in self.parameters():
-            p.requires_grad = False
-
-        # Estadísticas ImageNet para renormalizar
-        self.register_buffer(
-            "mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
-        self.register_buffer(
-            "std",  torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
-
-    def _preprocess(self, x: torch.Tensor) -> torch.Tensor:
-        """[-1,1] → ImageNet normalization, float32"""
-        x = x.float() * 0.5 + 0.5          # → [0,1]
-        return (x - self.mean) / self.std
-
-    def forward(self, pred: torch.Tensor,
-                target: torch.Tensor) -> torch.Tensor:
-        pred_n   = self._preprocess(pred)
-        target_n = self._preprocess(target)
-
-        # slice1: imagen (3ch) → features relu2_2 (128ch)
-        # slice2: features relu2_2 (128ch) → features relu3_3 (256ch)
-        # slice2 recibe la SALIDA de slice1, no la imagen original
-        feat1_pred   = self.slice1(pred_n)
-        feat1_target = self.slice1(target_n)
-        feat2_pred   = self.slice2(feat1_pred)
-        feat2_target = self.slice2(feat1_target)
-
-        loss = (F.l1_loss(feat1_pred, feat1_target) +
-                F.l1_loss(feat2_pred, feat2_target))
-        return loss
-
-
 def kl_divergence_loss(posterior) -> torch.Tensor:
     """
     Regularización KL para mantener el espacio latente gaussiano.
@@ -342,7 +288,12 @@ def train(args):
           f"({100*n_trainable/n_total:.1f}%)")
 
     # ── 4.3 Pérdidas ──────────────────────────────────────────────────────────
-    perceptual_loss_fn = PerceptualLoss().to(device)
+    print(f"\nCargando HistoPerceptualLoss desde: {args.histo_encoder_ckpt}")
+    perceptual_loss_fn = HistoPerceptualLoss(
+        checkpoint_path=args.histo_encoder_ckpt,
+        w_fine=args.histo_w_fine,
+        w_medium=args.histo_w_medium,
+    ).to(device)
 
     # ── 4.4 Dataset y DataLoaders ─────────────────────────────────────────────
     # Obtener lista completa de paths ordenada
@@ -604,12 +555,20 @@ def parse_args():
                    help="Simula batch efectivo de batch_size * grad_accum")
     p.add_argument("--max_steps",   type=int,   default=10_000)
 
+    p.add_argument("--histo_encoder_ckpt", type=str,
+                   default="./checkpoints/histo_encoder.pt",
+                   help="Checkpoint .pt generado por histo_perceptual_loss.py")
+    p.add_argument("--histo_w_fine", type=float, default=0.4,
+                   help="Peso de features finas (layer2) en HistoPerceptualLoss")
+    p.add_argument("--histo_w_medium", type=float, default=0.6,
+                   help="Peso de features medias (layer3) en HistoPerceptualLoss")
+
 
     # Pesos de pérdida
     p.add_argument("--w_recon",      type=float, default=1.0,
                    help="Peso de la pérdida L1 de reconstrucción")
     p.add_argument("--w_perceptual", type=float, default=0.5,
-                   help="Peso de la pérdida perceptual VGG")
+                   help="Peso de la pérdida perceptual histológica")
     p.add_argument("--w_kl",         type=float, default=1e-6,
                    help="Peso de la regularización KL (mantener muy bajo)")
 

@@ -15,6 +15,11 @@ from torch.utils.data import DataLoader, Dataset
 
 from model import HistoDiffusionModule, _pad_to_multiple, _unpad
 
+try:
+    from .histo_perceptual_loss import HistoPerceptualLoss
+except ImportError:
+    from histo_perceptual_loss import HistoPerceptualLoss
+
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 
@@ -320,8 +325,36 @@ class InterpolationDiffusionModule(HistoDiffusionModule):
     UNet, VAE, text encoder, and SwinIR are frozen.
     """
 
-    def __init__(self, model_id: str, swinir_ckpt: str, lr: float = 1e-4):
-        super().__init__(model_id=model_id, swinir_ckpt=swinir_ckpt, lr=lr)
+    def __init__(
+        self,
+        model_id: str,
+        swinir_ckpt: str,
+        lr: float = 1e-4,
+        vae_path: str | None = None,
+        histo_encoder_ckpt: str | None = None,
+        w_histo_perceptual: float = 0.0,
+        histo_w_fine: float = 0.4,
+        histo_w_medium: float = 0.6,
+    ):
+        super().__init__(model_id=model_id, swinir_ckpt=swinir_ckpt, lr=lr, vae_path=vae_path)
+        self.w_histo_perceptual = float(w_histo_perceptual)
+        self.use_histo_perceptual = self.w_histo_perceptual > 0.0
+
+        if self.use_histo_perceptual:
+            if not histo_encoder_ckpt:
+                raise ValueError(
+                    "w_histo_perceptual > 0 requiere --histo_encoder_ckpt con un checkpoint valido."
+                )
+            self.histo_perceptual = HistoPerceptualLoss(
+                checkpoint_path=histo_encoder_ckpt,
+                w_fine=histo_w_fine,
+                w_medium=histo_w_medium,
+            )
+            self.histo_perceptual.eval()
+            for p in self.histo_perceptual.parameters():
+                p.requires_grad = False
+        else:
+            self.histo_perceptual = None
 
         # Freeze UNet explicitly (safety guard requested in architecture spec).
         self.unet.eval()
@@ -411,10 +444,48 @@ class InterpolationDiffusionModule(HistoDiffusionModule):
             mid_block_additional_residual=control_mid,
         ).sample
 
-        loss = F.mse_loss(eps_pred, eps)
+        loss_diffusion = F.mse_loss(eps_pred, eps)
+
+        loss_histo_perceptual = torch.zeros((), device=loss_diffusion.device, dtype=loss_diffusion.dtype)
+        if self.use_histo_perceptual:
+            # Reconstruct x0 from epsilon prediction with per-sample timesteps.
+            alpha_cumprod = self.noise_scheduler.alphas_cumprod.to(z_mid_t.device)
+            alpha_bar_t = alpha_cumprod[timesteps].view(-1, 1, 1, 1).to(z_mid_t.dtype)
+            alpha_bar_t = alpha_bar_t.clamp(min=1e-7, max=1.0)
+            one_minus_alpha_bar_t = (1.0 - alpha_bar_t).clamp(min=0.0)
+
+            z0_pred = (z_mid_t - one_minus_alpha_bar_t.sqrt() * eps_pred) / alpha_bar_t.sqrt()
+            z0_pred = z0_pred.clamp(-10.0, 10.0)
+
+            img_mid_pred = self.vae.decode(z0_pred / self.vae.config.scaling_factor).sample
+            img_mid_gt_n1_1 = img_mid_gt * 2.0 - 1.0
+
+            img_mid_pred = _unpad(img_mid_pred, pad)
+            img_mid_gt_n1_1 = _unpad(img_mid_gt_n1_1, pad)
+            loss_histo_perceptual = self.histo_perceptual(img_mid_pred, img_mid_gt_n1_1)
+
+        loss = loss_diffusion + self.w_histo_perceptual * loss_histo_perceptual
 
         # Optional sanity check: unpad midpoint for potential future metrics hooks.
         _ = _unpad(img_mid_gt, pad)
+
+        self.log(
+            f"{stage}/loss_diffusion",
+            loss_diffusion,
+            prog_bar=False,
+            on_step=(stage == "train"),
+            on_epoch=True,
+            batch_size=bsz,
+        )
+        if self.use_histo_perceptual:
+            self.log(
+                f"{stage}/loss_histo_perceptual",
+                loss_histo_perceptual,
+                prog_bar=False,
+                on_step=(stage == "train"),
+                on_epoch=True,
+                batch_size=bsz,
+            )
 
         self.log(
             f"{stage}/loss",
@@ -554,6 +625,11 @@ def run_train(args) -> None:
         model_id=args.model_id,
         swinir_ckpt=args.swinir_ckpt,
         lr=args.lr,
+        vae_path=args.vae_path,
+        histo_encoder_ckpt=args.histo_encoder_ckpt,
+        w_histo_perceptual=args.w_histo_perceptual,
+        histo_w_fine=args.histo_w_fine,
+        histo_w_medium=args.histo_w_medium,
     )
 
     ckpt_cb = L.pytorch.callbacks.ModelCheckpoint(
@@ -590,11 +666,19 @@ def run_did_infer(args) -> None:
         model_id=args.model_id,
         swinir_ckpt=args.swinir_ckpt,
         lr=1e-4,
+        vae_path=args.vae_path,
     ).to(device)
 
     ckpt = torch.load(args.checkpoint, map_location="cpu")
     state = ckpt.get("state_dict", ckpt)
-    model.load_state_dict(state, strict=True)
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    missing_core = [k for k in missing if not k.startswith("histo_perceptual.")]
+    unexpected_core = [k for k in unexpected if not k.startswith("histo_perceptual.")]
+    if missing_core or unexpected_core:
+        raise RuntimeError(
+            "Checkpoint incompatible con la arquitectura actual. "
+            f"missing={missing_core[:10]} unexpected={unexpected_core[:10]}"
+        )
     model.eval()
 
     start_path = Path(args.start_img)
@@ -640,6 +724,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--val_root", type=str, required=True)
     p_train.add_argument("--swinir_ckpt", type=str, required=True)
     p_train.add_argument("--model_id", type=str, default="sd2-community/stable-diffusion-2-1")
+    p_train.add_argument(
+        "--vae_path",
+        type=str,
+        default=None,
+        help="Ruta opcional a VAE fine-tuneado (AutoencoderKL.save_pretrained).",
+    )
+    p_train.add_argument(
+        "--histo_encoder_ckpt",
+        type=str,
+        default=None,
+        help="Checkpoint del encoder histologico para perdida perceptual (opcional).",
+    )
+    p_train.add_argument(
+        "--w_histo_perceptual",
+        type=float,
+        default=0.0,
+        help="Peso de perdida histo-perceptual adicional sobre x0 reconstruida.",
+    )
+    p_train.add_argument(
+        "--histo_w_fine",
+        type=float,
+        default=0.4,
+        help="Peso de features finas (layer2) en HistoPerceptualLoss.",
+    )
+    p_train.add_argument(
+        "--histo_w_medium",
+        type=float,
+        default=0.6,
+        help="Peso de features medias (layer3) en HistoPerceptualLoss.",
+    )
 
     p_train.add_argument("--train_gaps", type=str, default="1-15")
     p_train.add_argument("--val_gaps", type=str, default="1-15")
@@ -675,6 +789,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_did.add_argument("--checkpoint", type=str, required=True)
     p_did.add_argument("--swinir_ckpt", type=str, required=True)
     p_did.add_argument("--model_id", type=str, default="sd2-community/stable-diffusion-2-1")
+    p_did.add_argument(
+        "--vae_path",
+        type=str,
+        default=None,
+        help="Ruta opcional a VAE fine-tuneado (AutoencoderKL.save_pretrained).",
+    )
 
     p_did.add_argument("--start_img", type=str, required=True)
     p_did.add_argument("--end_img", type=str, required=True)

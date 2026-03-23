@@ -98,6 +98,18 @@ def load_swinir(checkpoint_path):
     return model
 
 
+def load_vae(model_id: str, vae_path: str | None = None) -> AutoencoderKL:
+    """
+    Load VAE either from a standalone finetuned directory or from SD pipeline.
+
+    If `vae_path` is provided, it must point to a directory created with
+    `AutoencoderKL.save_pretrained(...)`.
+    """
+    if vae_path:
+        return AutoencoderKL.from_pretrained(vae_path)
+    return AutoencoderKL.from_pretrained(model_id, subfolder="vae")
+
+
 class IRControlNet(nn.Module):
     """
     ControlNet branch (Fcond) - trainable copy of UNet encoder + middle block.
@@ -229,12 +241,12 @@ class HistoDiffusionModule(L.LightningModule):
     Interpolation-specific train/infer logic is defined in
     train_interpolation_diffusion.py.
     """
-    def __init__(self, model_id, swinir_ckpt, lr=1e-4):
+    def __init__(self, model_id, swinir_ckpt, lr=1e-4, vae_path: str | None = None):
         super().__init__()
         self.save_hyperparameters()
 
         # Load Stable Diffusion 2.1 components (fixed denoiser branch)
-        self.vae = AutoencoderKL.from_pretrained(model_id, subfolder="vae")
+        self.vae = load_vae(model_id=model_id, vae_path=vae_path)
         self.unet = UNet2DConditionModel.from_pretrained(model_id, subfolder="unet")
         self.tokenizer = CLIPTokenizer.from_pretrained(model_id, subfolder="tokenizer")
         self.text_encoder = CLIPTextModel.from_pretrained(model_id, subfolder="text_encoder")

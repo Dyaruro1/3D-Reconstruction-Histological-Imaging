@@ -94,6 +94,7 @@ def load_swinir(checkpoint_path):
 
     in_chans = int(conv_first.shape[1])
     embed_dim = int(conv_first.shape[0])
+    use_interpolation_mode = out_chans is not None and out_chans != in_chans
     has_sr_head = (
         "conv_before_upsample.0.weight" in state_dict
         or any(k.startswith("upsample.") for k in state_dict)
@@ -102,12 +103,16 @@ def load_swinir(checkpoint_path):
     # Try likely variants in order; this supports both SR x4 and interpolation checkpoints.
     candidate_cfgs = []
     if has_sr_head:
-        candidate_cfgs.append(dict(upsampler="pixelshuffle", upscale=4))
+        candidate_cfgs.append(dict(upsampler="pixelshuffle", upscale=4, interpolation=False))
     else:
-        candidate_cfgs.append(dict(upsampler="", upscale=1))
+        candidate_cfgs.append(
+            dict(upsampler="", upscale=1, interpolation=use_interpolation_mode)
+        )
     # Fallback to the other family in case checkpoint conventions differ.
-    candidate_cfgs.append(dict(upsampler="", upscale=1))
-    candidate_cfgs.append(dict(upsampler="pixelshuffle", upscale=4))
+    candidate_cfgs.append(
+        dict(upsampler="", upscale=1, interpolation=use_interpolation_mode)
+    )
+    candidate_cfgs.append(dict(upsampler="pixelshuffle", upscale=4, interpolation=False))
 
     last_err = None
     model = None
@@ -126,6 +131,7 @@ def load_swinir(checkpoint_path):
                 mlp_ratio=2,
                 upsampler=cfg["upsampler"],
                 resi_connection="1conv",
+                interpolation=cfg["interpolation"],
             )
 
             missing, unexpected = model.load_state_dict(state_dict, strict=False)
@@ -146,7 +152,8 @@ def load_swinir(checkpoint_path):
             print(
                 f"[SwinIR] loaded ckpt={checkpoint_path} "
                 f"in_chans={in_chans} out_chans={out_chans} embed_dim={embed_dim} "
-                f"upsampler='{cfg['upsampler']}' upscale={cfg['upscale']}"
+                f"upsampler='{cfg['upsampler']}' upscale={cfg['upscale']} "
+                f"interpolation={cfg['interpolation']}"
             )
             break
         except Exception as e:

@@ -73,23 +73,87 @@ def load_swinir(checkpoint_path):
     spec.loader.exec_module(module)
     SwinIR = module.SwinIR
 
-    # Initialize SwinIR with 4x upscaling configuration
-    model = SwinIR(
-        upscale=4,
-        in_chans=3,
-        img_size=64,
-        window_size=8,
-        img_range=1.0,
-        depths=[6, 6, 6, 6, 6, 6],  # 6 Swin Transformer blocks per stage
-        embed_dim=180,
-        num_heads=[6, 6, 6, 6, 6, 6],
-        mlp_ratio=2,
-        upsampler="pixelshuffle",
-        resi_connection="1conv",
-    )
-    # Load pretrained weights
     state = torch.load(checkpoint_path, map_location="cpu")
-    model.load_state_dict(state["params"] if "params" in state else state, strict=True)
+    state_dict = state["params"] if "params" in state else state
+
+    # Some checkpoints include shape-dependent buffers that are regenerated at runtime.
+    # Drop them to avoid false mismatches across crop sizes/platforms.
+    state_dict = {
+        k: v for k, v in state_dict.items()
+        if not (k.endswith("attn_mask") or k.endswith("relative_position_index"))
+    }
+
+    conv_first = state_dict.get("conv_first.weight")
+    if conv_first is None:
+        raise RuntimeError(
+            f"Invalid SwinIR checkpoint (missing conv_first.weight): {checkpoint_path}"
+        )
+
+    in_chans = int(conv_first.shape[1])
+    embed_dim = int(conv_first.shape[0])
+    has_sr_head = (
+        "conv_before_upsample.0.weight" in state_dict
+        or any(k.startswith("upsample.") for k in state_dict)
+    )
+
+    # Try likely variants in order; this supports both SR x4 and interpolation checkpoints.
+    candidate_cfgs = []
+    if has_sr_head:
+        candidate_cfgs.append(dict(upsampler="pixelshuffle", upscale=4))
+    else:
+        candidate_cfgs.append(dict(upsampler="", upscale=1))
+    # Fallback to the other family in case checkpoint conventions differ.
+    candidate_cfgs.append(dict(upsampler="", upscale=1))
+    candidate_cfgs.append(dict(upsampler="pixelshuffle", upscale=4))
+
+    last_err = None
+    model = None
+    for cfg in candidate_cfgs:
+        try:
+            model = SwinIR(
+                upscale=cfg["upscale"],
+                in_chans=in_chans,
+                img_size=64,
+                window_size=8,
+                img_range=1.0,
+                depths=[6, 6, 6, 6, 6, 6],
+                embed_dim=embed_dim,
+                num_heads=[6, 6, 6, 6, 6, 6],
+                mlp_ratio=2,
+                upsampler=cfg["upsampler"],
+                resi_connection="1conv",
+            )
+
+            missing, unexpected = model.load_state_dict(state_dict, strict=False)
+            missing_core = [
+                k for k in missing
+                if not (k.endswith("attn_mask") or k.endswith("relative_position_index"))
+            ]
+            unexpected_core = [
+                k for k in unexpected
+                if not (k.endswith("attn_mask") or k.endswith("relative_position_index"))
+            ]
+            if missing_core or unexpected_core:
+                raise RuntimeError(
+                    f"SwinIR state mismatch. missing={missing_core[:10]} "
+                    f"unexpected={unexpected_core[:10]}"
+                )
+
+            print(
+                f"[SwinIR] loaded ckpt={checkpoint_path} "
+                f"in_chans={in_chans} embed_dim={embed_dim} "
+                f"upsampler='{cfg['upsampler']}' upscale={cfg['upscale']}"
+            )
+            break
+        except Exception as e:
+            last_err = e
+            model = None
+
+    if model is None:
+        raise RuntimeError(
+            f"Could not load SwinIR checkpoint with supported variants: {checkpoint_path}\n"
+            f"Last error: {last_err}"
+        )
     
     # Freeze SwinIR - it should not be trained
     model.eval()

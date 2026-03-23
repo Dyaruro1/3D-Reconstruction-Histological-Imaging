@@ -3,6 +3,7 @@ import csv
 import os
 import re
 import shutil
+import errno
 from pathlib import Path
 from typing import Iterable, List, Tuple
 
@@ -67,11 +68,26 @@ def link_or_copy(src: Path, dst: Path, mode: str) -> None:
         return
 
     if mode == "hardlink":
-        os.link(src, dst)
+        try:
+            os.link(src, dst)
+        except OSError as e:
+            # Some cloud filesystems (FUSE/NFS/object layers) do not support hardlinks.
+            if e.errno in {errno.ENOSYS, errno.EPERM, errno.EXDEV, errno.EOPNOTSUPP, errno.ENOTSUP}:
+                print(f"[warn] hardlink no soportado, copiando archivo: {src.name}")
+                shutil.copy2(src, dst)
+            else:
+                raise
         return
 
     if mode == "symlink":
-        os.symlink(src, dst)
+        try:
+            os.symlink(src, dst)
+        except OSError as e:
+            if e.errno in {errno.ENOSYS, errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP}:
+                print(f"[warn] symlink no soportado, copiando archivo: {src.name}")
+                shutil.copy2(src, dst)
+            else:
+                raise
         return
 
     raise ValueError(f"Unsupported mode: {mode}")

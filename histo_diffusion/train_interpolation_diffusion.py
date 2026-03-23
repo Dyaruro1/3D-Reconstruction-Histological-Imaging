@@ -4,7 +4,7 @@ import os
 import random
 import re
 from pathlib import Path
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Sequence, Set, Tuple
 
 import lightning as L
 import numpy as np
@@ -35,6 +35,68 @@ def _require_arg(value: str | None, arg_name: str, env_name: str) -> str:
         f"Missing required argument {arg_name}. "
         f"Provide {arg_name} or set environment variable {env_name}."
     )
+
+
+def collect_slice_ids(root: Path) -> List[int]:
+    """Collect unique numeric slice IDs from a root directory."""
+    if not root.is_dir():
+        raise FileNotFoundError(f"Dataset root not found: {root}")
+
+    ids: Dict[int, Path] = {}
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in _IMAGE_EXTS:
+            continue
+        sid = extract_slice_id(p)
+        if sid is None:
+            continue
+        if sid in ids:
+            raise ValueError(
+                f"Duplicate slice index {sid}:\n"
+                f"  {ids[sid]}\n"
+                f"  {p}"
+            )
+        ids[sid] = p
+
+    if not ids:
+        raise RuntimeError(
+            f"No numeric slice IDs found under: {root}. "
+            "Expected filenames like 0001.tiff or slice_00500_HE_full.tif"
+        )
+    return sorted(ids.keys())
+
+
+def split_slice_ids(
+    slice_ids: Sequence[int],
+    val_ratio: float,
+    mode: str,
+    seed: int,
+) -> Tuple[Set[int], Set[int]]:
+    """Split slice IDs into train/val sets without creating new files."""
+    ids = sorted(slice_ids)
+    n = len(ids)
+    if n < 3:
+        raise ValueError(f"Need at least 3 slices for interpolation, found {n}.")
+
+    if not (0.0 < val_ratio < 1.0):
+        raise ValueError(f"split_val_ratio must be in (0,1), got {val_ratio}.")
+
+    n_val = max(1, int(round(n * val_ratio)))
+    n_val = min(n_val, n - 1)
+
+    if mode == "chronological":
+        train_ids = ids[: n - n_val]
+        val_ids = ids[n - n_val :]
+    elif mode == "random":
+        rng = random.Random(seed)
+        shuffled = ids[:]
+        rng.shuffle(shuffled)
+        val_set = set(shuffled[:n_val])
+        train_ids = [x for x in ids if x not in val_set]
+        val_ids = [x for x in ids if x in val_set]
+    else:
+        raise ValueError(f"Unsupported split_mode: {mode}")
+
+    return set(train_ids), set(val_ids)
 
 
 def parse_gap_spec(gap_spec: str) -> List[int]:
@@ -140,6 +202,7 @@ class HistoInterpolationDataset(Dataset):
         patch_size: int = 0,
         random_triplet: bool = True,
         dataset_length: int = 0,
+        include_slice_ids: Set[int] | None = None,
     ):
         super().__init__()
         self.root = Path(root)
@@ -148,6 +211,7 @@ class HistoInterpolationDataset(Dataset):
         self.patch_size = int(patch_size)
         self.random_triplet = bool(random_triplet)
         self.dataset_length = int(dataset_length)
+        self.include_slice_ids = include_slice_ids
 
         if not self.root.is_dir():
             raise FileNotFoundError(f"Dataset root not found: {self.root}")
@@ -176,6 +240,15 @@ class HistoInterpolationDataset(Dataset):
                 "No numeric slice IDs could be parsed from filenames. "
                 "Example expected: slice_00500_HE_full.tif"
             )
+
+        if self.include_slice_ids is not None:
+            self.index_to_path = {
+                sid: p for sid, p in self.index_to_path.items() if sid in self.include_slice_ids
+            }
+            if not self.index_to_path:
+                raise RuntimeError(
+                    f"No slices from include_slice_ids were found under {self.root}."
+                )
 
         self.slice_ids = sorted(self.index_to_path.keys())
         available = set(self.slice_ids)
@@ -263,8 +336,8 @@ class HistoInterpolationDataset(Dataset):
 class HistoInterpolationDataModule(L.LightningDataModule):
     def __init__(
         self,
-        train_root: str,
-        val_root: str,
+        train_root: str | None,
+        val_root: str | None,
         train_gaps: Sequence[int],
         val_gaps: Sequence[int],
         batch_size: int,
@@ -273,6 +346,10 @@ class HistoInterpolationDataModule(L.LightningDataModule):
         val_crop_size: int = 0,
         train_length: int = 0,
         val_length: int = 0,
+        data_root_unified: str | None = None,
+        split_val_ratio: float = 0.10,
+        split_mode: str = "chronological",
+        split_seed: int = 42,
     ):
         super().__init__()
         self.train_root = train_root
@@ -285,23 +362,57 @@ class HistoInterpolationDataModule(L.LightningDataModule):
         self.val_crop_size = val_crop_size
         self.train_length = train_length
         self.val_length = val_length
+        self.data_root_unified = data_root_unified
+        self.split_val_ratio = split_val_ratio
+        self.split_mode = split_mode
+        self.split_seed = split_seed
 
     def setup(self, stage=None):
+        train_ids = None
+        val_ids = None
+        train_root = self.train_root
+        val_root = self.val_root
+
+        if self.data_root_unified:
+            root = Path(self.data_root_unified)
+            all_ids = collect_slice_ids(root)
+            train_ids, val_ids = split_slice_ids(
+                slice_ids=all_ids,
+                val_ratio=self.split_val_ratio,
+                mode=self.split_mode,
+                seed=self.split_seed,
+            )
+            train_root = str(root)
+            val_root = str(root)
+
+            train_sorted = sorted(train_ids)
+            val_sorted = sorted(val_ids)
+            print(
+                f"[split] unified_root={root} mode={self.split_mode} val_ratio={self.split_val_ratio} "
+                f"seed={self.split_seed}"
+            )
+            print(
+                f"[split] train_ids={len(train_sorted)} range={train_sorted[0]}..{train_sorted[-1]} | "
+                f"val_ids={len(val_sorted)} range={val_sorted[0]}..{val_sorted[-1]}"
+            )
+
         self.train_set = HistoInterpolationDataset(
-            root=self.train_root,
+            root=train_root,
             gaps=self.train_gaps,
             phase="train",
             patch_size=self.train_crop_size,
             random_triplet=True,
             dataset_length=self.train_length,
+            include_slice_ids=train_ids,
         )
         self.val_set = HistoInterpolationDataset(
-            root=self.val_root,
+            root=val_root,
             gaps=self.val_gaps,
             phase="val",
             patch_size=self.val_crop_size,
             random_triplet=False,
             dataset_length=self.val_length,
+            include_slice_ids=val_ids,
         )
 
     def train_dataloader(self):
@@ -622,8 +733,11 @@ def run_train(args) -> None:
     if args.kair_root:
         os.environ["KAIR_ROOT"] = args.kair_root
 
-    args.train_root = _require_arg(args.train_root, "--train_root", "HISTO_TRAIN_ROOT")
-    args.val_root = _require_arg(args.val_root, "--val_root", "HISTO_VAL_ROOT")
+    if args.data_root_unified:
+        args.data_root_unified = str(Path(args.data_root_unified))
+    else:
+        args.train_root = _require_arg(args.train_root, "--train_root", "HISTO_TRAIN_ROOT")
+        args.val_root = _require_arg(args.val_root, "--val_root", "HISTO_VAL_ROOT")
     args.swinir_ckpt = _require_arg(args.swinir_ckpt, "--swinir_ckpt", "HISTO_SWINIR_CKPT")
 
     L.seed_everything(args.seed, workers=True)
@@ -639,6 +753,10 @@ def run_train(args) -> None:
         val_crop_size=args.val_crop_size,
         train_length=args.train_length,
         val_length=args.val_length,
+        data_root_unified=args.data_root_unified,
+        split_val_ratio=args.split_val_ratio,
+        split_mode=args.split_mode,
+        split_seed=args.split_seed,
     )
 
     model = InterpolationDiffusionModule(
@@ -748,6 +866,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_train = sub.add_parser("train", help="Train interpolation ControlNet (UNet frozen)")
     p_train.add_argument("--train_root", type=str, default=os.environ.get("HISTO_TRAIN_ROOT"))
     p_train.add_argument("--val_root", type=str, default=os.environ.get("HISTO_VAL_ROOT"))
+    p_train.add_argument(
+        "--data_root_unified",
+        type=str,
+        default=os.environ.get("HISTO_DATA_DIR"),
+        help=(
+            "Carpeta unica de slices para split interno sin copias. "
+            "Si se usa, train_root/val_root pasan a ser opcionales."
+        ),
+    )
+    p_train.add_argument(
+        "--split_val_ratio",
+        type=float,
+        default=0.10,
+        help="Fraccion de validacion para split interno (0,1).",
+    )
+    p_train.add_argument(
+        "--split_mode",
+        type=str,
+        choices=["chronological", "random"],
+        default="chronological",
+        help="Modo de split interno sobre data_root_unified.",
+    )
+    p_train.add_argument(
+        "--split_seed",
+        type=int,
+        default=42,
+        help="Semilla para split interno cuando split_mode=random.",
+    )
     p_train.add_argument("--swinir_ckpt", type=str, default=os.environ.get("HISTO_SWINIR_CKPT"))
     p_train.add_argument(
         "--model_id",

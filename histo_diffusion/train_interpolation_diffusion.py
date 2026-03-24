@@ -11,6 +11,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
+from lightning.pytorch.callbacks import Callback
 from torch.utils.data import DataLoader, Dataset
 
 from model import HistoDiffusionModule, _pad_to_multiple, _unpad
@@ -729,6 +730,35 @@ def did_recursive_fill(
     did_recursive_fill(model, known, mid, right_idx, steps, seed, alpha)
 
 
+class RollingCheckpointCallback(Callback):
+    """Save a single rolling checkpoint file every N train steps."""
+
+    def __init__(self, every_n_steps: int, filename: str = "rolling_last.ckpt"):
+        super().__init__()
+        self.every_n_steps = int(every_n_steps)
+        self.filename = str(filename)
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+        if self.every_n_steps <= 0:
+            return
+
+        step = int(trainer.global_step)
+        if step <= 0 or (step % self.every_n_steps) != 0:
+            return
+
+        if not trainer.is_global_zero:
+            return
+
+        log_dir = trainer.log_dir
+        if not log_dir:
+            return
+
+        out_path = Path(log_dir) / "checkpoints" / self.filename
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        trainer.save_checkpoint(str(out_path), weights_only=False)
+        print(f"[ckpt] rolling checkpoint saved at step={step}: {out_path}")
+
+
 def run_train(args) -> None:
     if args.kair_root:
         os.environ["KAIR_ROOT"] = args.kair_root
@@ -780,6 +810,10 @@ def run_train(args) -> None:
     )
 
     lr_cb = L.pytorch.callbacks.LearningRateMonitor(logging_interval="step")
+    rolling_ckpt_cb = RollingCheckpointCallback(
+        every_n_steps=args.rolling_ckpt_every_n_steps,
+        filename=args.rolling_ckpt_filename,
+    )
     tb_logger = L.pytorch.loggers.TensorBoardLogger(save_dir=args.log_dir, name="tb_interp")
     csv_logger = L.pytorch.loggers.CSVLogger(save_dir=args.log_dir, name="csv_interp")
 
@@ -788,7 +822,7 @@ def run_train(args) -> None:
         precision=args.precision,
         gradient_clip_val=args.gradient_clip_val,
         gradient_clip_algorithm=args.gradient_clip_algorithm,
-        callbacks=[ckpt_cb, lr_cb],
+        callbacks=[ckpt_cb, lr_cb, rolling_ckpt_cb],
         logger=[tb_logger, csv_logger],
         log_every_n_steps=args.log_every_n_steps,
         val_check_interval=args.val_check_interval,
@@ -962,6 +996,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--save_weights_only", action="store_true", default=True)
     p_train.add_argument("--no_save_weights_only", dest="save_weights_only", action="store_false")
     p_train.add_argument("--resume_from_checkpoint", type=str, default=None)
+    p_train.add_argument(
+        "--rolling_ckpt_every_n_steps",
+        type=int,
+        default=0,
+        help=(
+            "Si >0, guarda checkpoint completo cada N steps en un archivo rolling unico "
+            "(sobrescribe siempre el mismo archivo)."
+        ),
+    )
+    p_train.add_argument(
+        "--rolling_ckpt_filename",
+        type=str,
+        default="rolling_last.ckpt",
+        help="Nombre del archivo rolling usado por --rolling_ckpt_every_n_steps.",
+    )
     p_train.add_argument("--seed", type=int, default=42)
 
     # -----------------------------

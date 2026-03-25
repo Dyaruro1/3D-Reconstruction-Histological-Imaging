@@ -1,40 +1,21 @@
+from __future__ import annotations
+
 import argparse
 import csv
 import json
-import os
 import random
 import re
 from pathlib import Path
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Tuple
 
 import numpy as np
 import torch
 from PIL import Image
 
-from train_interpolation_diffusion import InterpolationDiffusionModule
+from model import HistoVAEInterpolator
 
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
-
-
-def parse_gap_list(text: str) -> List[int]:
-    values = set()
-    for chunk in [x.strip() for x in text.split(",") if x.strip()]:
-        if "-" in chunk:
-            a_str, b_str = chunk.split("-", 1)
-            a = int(a_str)
-            b = int(b_str)
-            lo, hi = sorted((a, b))
-            for v in range(lo, hi + 1):
-                if v > 0:
-                    values.add(v)
-        else:
-            v = int(chunk)
-            if v > 0:
-                values.add(v)
-    if not values:
-        raise ValueError(f"Invalid gap list: {text}")
-    return sorted(values)
 
 
 def extract_slice_id(path: Path) -> int | None:
@@ -69,6 +50,13 @@ def load_image_tensor(path: Path, device: torch.device) -> torch.Tensor:
     return ten.to(device)
 
 
+def save_image_tensor(x: torch.Tensor, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    z = x.detach().cpu().clamp(0.0, 1.0)
+    arr = (z * 255.0).round().to(torch.uint8).squeeze(0).permute(1, 2, 0).numpy()
+    Image.fromarray(arr).save(path)
+
+
 def tensor_to_hwc01(x: torch.Tensor) -> np.ndarray:
     arr = x.detach().cpu().squeeze(0).permute(1, 2, 0).numpy()
     return np.clip(arr, 0.0, 1.0)
@@ -86,113 +74,42 @@ def compute_metrics(pred: torch.Tensor, target: torch.Tensor) -> Tuple[float, fl
     return ssim, mae, mse
 
 
-def build_candidates(slice_ids: Sequence[int], gap: int) -> List[Tuple[int, int, int]]:
-    s = set(slice_ids)
-    out = []
-    for mid in sorted(slice_ids):
-        top = mid - gap
-        bot = mid + gap
-        if top in s and bot in s:
-            out.append((top, mid, bot))
-    return out
-
-
-def load_model(args, device: torch.device) -> InterpolationDiffusionModule:
-    model = InterpolationDiffusionModule(
-        model_id=args.model_id,
-        swinir_ckpt=args.swinir_ckpt,
-        lr=1e-4,
-        vae_path=args.vae_path,
-    ).to(device)
-
-    ckpt = torch.load(args.checkpoint, map_location="cpu")
-    state = ckpt.get("state_dict", ckpt)
-    missing, unexpected = model.load_state_dict(state, strict=False)
-
-    missing_core = [k for k in missing if not k.startswith("histo_perceptual.")]
-    unexpected_core = [k for k in unexpected if not k.startswith("histo_perceptual.")]
-    if missing_core or unexpected_core:
-        raise RuntimeError(
-            "Checkpoint incompatible with model. "
-            f"missing={missing_core[:10]} unexpected={unexpected_core[:10]}"
+def build_triplet_candidates(slice_ids: List[int], endpoint_gap: int) -> List[Tuple[int, int, int]]:
+    if endpoint_gap <= 0:
+        raise ValueError(f"endpoint_gap must be > 0, got {endpoint_gap}")
+    if endpoint_gap % 2 != 0:
+        raise ValueError(
+            f"endpoint_gap must be even to have an integer midpoint, got {endpoint_gap}"
         )
 
-    model.eval()
-    return model
+    available = set(slice_ids)
+    half_gap = endpoint_gap // 2
+    candidates: List[Tuple[int, int, int]] = []
+
+    for top_id in sorted(slice_ids):
+        bottom_id = top_id + endpoint_gap
+        mid_id = top_id + half_gap
+        if bottom_id in available and mid_id in available:
+            candidates.append((top_id, mid_id, bottom_id))
+
+    return candidates
 
 
-def evaluate_gap(
-    model: InterpolationDiffusionModule,
-    slice_map: Dict[int, Path],
-    gap: int,
-    max_samples: int,
-    steps: int,
-    alpha: float,
-    base_seed: int,
-    device: torch.device,
-) -> List[dict]:
-    candidates = build_candidates(sorted(slice_map.keys()), gap)
-    if not candidates:
-        return []
+def summarize(rows: List[dict], endpoint_gap: int) -> dict:
+    ssim_vals = np.array([x["ssim"] for x in rows], dtype=np.float64)
+    mae_vals = np.array([x["mae"] for x in rows], dtype=np.float64)
+    mse_vals = np.array([x["mse"] for x in rows], dtype=np.float64)
 
-    random.shuffle(candidates)
-    chosen = candidates[: min(max_samples, len(candidates))]
-
-    rows = []
-    for idx, (top_id, mid_id, bot_id) in enumerate(chosen):
-        top = load_image_tensor(slice_map[top_id], device)
-        mid_gt = load_image_tensor(slice_map[mid_id], device)
-        bot = load_image_tensor(slice_map[bot_id], device)
-
-        with torch.no_grad():
-            pred = model.infer_mid_slice(
-                img_top=top,
-                img_bottom=bot,
-                steps=steps,
-                seed=base_seed + idx,
-                alpha=alpha,
-            )
-
-        ssim, mae, mse = compute_metrics(pred, mid_gt)
-        rows.append(
-            {
-                "gap": gap,
-                "top_id": top_id,
-                "mid_id": mid_id,
-                "bottom_id": bot_id,
-                "ssim": ssim,
-                "mae": mae,
-                "mse": mse,
-            }
-        )
-
-    return rows
-
-
-def summarize(rows: List[dict]) -> List[dict]:
-    by_gap: Dict[int, List[dict]] = {}
-    for r in rows:
-        by_gap.setdefault(int(r["gap"]), []).append(r)
-
-    summary = []
-    for gap in sorted(by_gap.keys()):
-        grp = by_gap[gap]
-        ssim_vals = np.array([x["ssim"] for x in grp], dtype=np.float64)
-        mae_vals = np.array([x["mae"] for x in grp], dtype=np.float64)
-        mse_vals = np.array([x["mse"] for x in grp], dtype=np.float64)
-        summary.append(
-            {
-                "gap": gap,
-                "n": int(len(grp)),
-                "ssim_mean": float(np.mean(ssim_vals)),
-                "ssim_std": float(np.std(ssim_vals)),
-                "mae_mean": float(np.mean(mae_vals)),
-                "mae_std": float(np.std(mae_vals)),
-                "mse_mean": float(np.mean(mse_vals)),
-                "mse_std": float(np.std(mse_vals)),
-            }
-        )
-    return summary
+    return {
+        "endpoint_gap": int(endpoint_gap),
+        "n": int(len(rows)),
+        "ssim_mean": float(np.mean(ssim_vals)),
+        "ssim_std": float(np.std(ssim_vals)),
+        "mae_mean": float(np.mean(mae_vals)),
+        "mae_std": float(np.std(mae_vals)),
+        "mse_mean": float(np.mean(mse_vals)),
+        "mse_std": float(np.std(mse_vals)),
+    }
 
 
 def write_csv(path: Path, rows: List[dict], fieldnames: List[str]) -> None:
@@ -205,79 +122,135 @@ def write_csv(path: Path, rows: List[dict], fieldnames: List[str]) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Evaluate interpolation metrics (SSIM/MAE/MSE) for multiple gaps.")
-    p.add_argument("--data_root", type=str, required=True, help="Root folder with original slices.")
-    p.add_argument("--checkpoint", type=str, required=True, help="Path to last.ckpt (or any checkpoint).")
-    p.add_argument("--swinir_ckpt", type=str, required=True, help="Path to SwinIR checkpoint.")
-    p.add_argument("--kair_root", type=str, default=os.environ.get("KAIR_ROOT"), help="Path to KAIR root.")
-    p.add_argument("--model_id", type=str, default=os.environ.get("HISTO_MODEL_ID", "sd2-community/stable-diffusion-2-1"))
-    p.add_argument("--vae_path", type=str, default=None, help="Optional path to finetuned VAE directory.")
-    p.add_argument("--gaps", type=str, default="2,4,8,16", help="Gap list, e.g. 2,4,8,16 or 1-8.")
-    p.add_argument("--max_samples_per_gap", type=int, default=100)
-    p.add_argument("--steps", type=int, default=50)
+    p = argparse.ArgumentParser(
+        description="Random-triplet evaluation for VAE+Slerp interpolation (top-bottom endpoint gap protocol)"
+    )
+    p.add_argument("--data_root", type=str, required=True, help="Root folder with original slices")
+    p.add_argument("--vae_path", type=str, default=None, help="Path to finetuned VAE directory")
+    p.add_argument("--model_id", type=str, default="stabilityai/sd-vae-ft-mse")
+    p.add_argument(
+        "--endpoint_gap",
+        type=int,
+        default=16,
+        help="Distance between top and bottom slices (e.g., 16 means top=4526 bottom=4542)",
+    )
+    p.add_argument("--num_triplets", type=int, default=10, help="Number of random triplets to evaluate")
     p.add_argument("--alpha", type=float, default=0.5)
+    p.add_argument("--pad_multiple", type=int, default=64)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--out_dir", type=str, default="./metrics_eval")
+    p.add_argument("--name_pad", type=int, default=5, help="Zero padding in output filename IDs")
+    p.add_argument("--save_ext", type=str, default="tiff", choices=["png", "tif", "tiff", "jpg", "jpeg"])
+    p.add_argument("--out_dir", type=str, default="./metrics_eval_vae_slerp_random")
+    p.add_argument("--cpu", action="store_true")
     return p.parse_args()
 
 
 def main() -> None:
     args = parse_args()
 
-    if args.kair_root:
-        os.environ["KAIR_ROOT"] = args.kair_root
+    if not (0.0 <= args.alpha <= 1.0):
+        raise ValueError(f"--alpha must be in [0,1], got {args.alpha}")
+    if args.pad_multiple <= 0:
+        raise ValueError(f"--pad_multiple must be > 0, got {args.pad_multiple}")
+    if args.num_triplets <= 0:
+        raise ValueError(f"--num_triplets must be > 0, got {args.num_triplets}")
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+
+    device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
     print(f"[info] device={device}")
 
-    gaps = parse_gap_list(args.gaps)
-    print(f"[info] gaps={gaps} | max_samples_per_gap={args.max_samples_per_gap}")
-
     slice_map = collect_slice_map(Path(args.data_root))
-    print(f"[info] slices found={len(slice_map)}")
+    slice_ids = sorted(slice_map.keys())
+    print(f"[info] slices found={len(slice_ids)}")
 
-    model = load_model(args, device)
-
-    all_rows: List[dict] = []
-    for gap in gaps:
-        rows = evaluate_gap(
-            model=model,
-            slice_map=slice_map,
-            gap=gap,
-            max_samples=args.max_samples_per_gap,
-            steps=args.steps,
-            alpha=args.alpha,
-            base_seed=args.seed + gap * 10000,
-            device=device,
+    candidates = build_triplet_candidates(slice_ids, endpoint_gap=args.endpoint_gap)
+    if not candidates:
+        raise RuntimeError(
+            f"No valid triplets found for endpoint_gap={args.endpoint_gap}. "
+            f"Check slice continuity in {args.data_root}."
         )
-        print(f"[info] gap={gap} evaluated={len(rows)}")
-        all_rows.extend(rows)
 
-    if not all_rows:
-        raise RuntimeError("No evaluable triplets found for requested gaps.")
+    random.shuffle(candidates)
+    chosen = candidates[: min(args.num_triplets, len(candidates))]
+    print(
+        f"[info] endpoint_gap={args.endpoint_gap} | available_triplets={len(candidates)} "
+        f"| selected={len(chosen)}"
+    )
 
-    summary = summarize(all_rows)
+    interpolator = HistoVAEInterpolator(
+        model_id=args.model_id,
+        vae_path=args.vae_path,
+        device=device,
+    )
 
     out_dir = Path(args.out_dir)
+    pred_dir = out_dir / "predictions"
+    pred_dir.mkdir(parents=True, exist_ok=True)
+
+    rows: List[dict] = []
+    for idx, (top_id, mid_id, bottom_id) in enumerate(chosen, start=1):
+        top = load_image_tensor(slice_map[top_id], device)
+        mid_gt = load_image_tensor(slice_map[mid_id], device)
+        bottom = load_image_tensor(slice_map[bottom_id], device)
+
+        with torch.no_grad():
+            pred = interpolator.interpolate(
+                img_top=top,
+                img_bottom=bottom,
+                alpha=args.alpha,
+                pad_multiple=args.pad_multiple,
+            )
+
+        out_name = (
+            f"{top_id:0{args.name_pad}d}top_to_{bottom_id:0{args.name_pad}d}bottom."
+            f"{args.save_ext}"
+        )
+        pred_path = pred_dir / out_name
+        save_image_tensor(pred, pred_path)
+
+        ssim, mae, mse = compute_metrics(pred, mid_gt)
+        rows.append(
+            {
+                "endpoint_gap": int(args.endpoint_gap),
+                "top_id": int(top_id),
+                "mid_id": int(mid_id),
+                "bottom_id": int(bottom_id),
+                "ssim": ssim,
+                "mae": mae,
+                "mse": mse,
+                "pred_path": str(pred_path),
+            }
+        )
+
+        print(
+            f"[info] {idx}/{len(chosen)} top={top_id} mid={mid_id} bottom={bottom_id} "
+            f"| SSIM={ssim:.4f} MAE={mae:.5f} MSE={mse:.6f}"
+        )
+
+    summary = summarize(rows, endpoint_gap=args.endpoint_gap)
+
     details_csv = out_dir / "metrics_details.csv"
-    summary_csv = out_dir / "metrics_summary.csv"
     summary_json = out_dir / "metrics_summary.json"
+    summary_csv = out_dir / "metrics_summary.csv"
 
     write_csv(
         details_csv,
-        all_rows,
-        ["gap", "top_id", "mid_id", "bottom_id", "ssim", "mae", "mse"],
+        rows,
+        ["endpoint_gap", "top_id", "mid_id", "bottom_id", "ssim", "mae", "mse", "pred_path"],
     )
     write_csv(
         summary_csv,
-        summary,
-        ["gap", "n", "ssim_mean", "ssim_std", "mae_mean", "mae_std", "mse_mean", "mse_std"],
+        [summary],
+        ["endpoint_gap", "n", "ssim_mean", "ssim_std", "mae_mean", "mae_std", "mse_mean", "mse_std"],
     )
 
-    summary_json.parent.mkdir(parents=True, exist_ok=True)
     with summary_json.open("w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
 
+    print(f"[done] predictions: {pred_dir}")
     print(f"[done] details: {details_csv}")
     print(f"[done] summary: {summary_csv}")
     print(f"[done] summary json: {summary_json}")

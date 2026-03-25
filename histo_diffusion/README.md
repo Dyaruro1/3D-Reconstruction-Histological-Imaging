@@ -1,124 +1,77 @@
-# Histo Diffusion (Interpolation Only)
+# Histo Diffusion (VAE + Slerp Baseline)
 
-This folder contains only the interpolation workflow for histological slice reconstruction.
+This folder is now dedicated exclusively to a single experiment:
+
+1. Encode top and bottom histology slices with a VAE.
+2. Interpolate both latents using Slerp.
+3. Decode the interpolated latent to reconstruct the midpoint image.
+
+The previous SwinIR/ControlNet/diffusion stack has been removed from this branch.
 
 ## Active files
 
-- `train_interpolation_diffusion.py`: stage-2 interpolation training and DID recursive inference.
-- `infer_slerp.py`: pairwise Slerp interpolation inference between top/bottom slices.
-- `model.py`: shared frozen diffusion backbone (VAE, UNet, text encoder, scheduler), frozen SwinIR prior loader, and trainable IRControlNet.
+- `model.py`
+  - VAE-only interpolation core (`HistoVAEInterpolator`)
+  - latent `slerp(...)`
+  - `pad_to_multiple(...)` and `unpad(...)`
+- `infer_slerp.py`
+  - `single` mode: one pair (`top`, `bottom`) -> one midpoint
+  - `batch` mode: adjacent-pair interpolation over a folder
+- `eval_interpolation_metrics.py`
+  - SSIM/MAE/MSE evaluation on top-mid-bottom triplets by gap
 
-## 1) Requirements
+## Requirements
 
 - Python 3.10+
-- PyTorch with CUDA (recommended)
-- `lightning`, `diffusers`, `transformers`, `Pillow`, `numpy`
-- KAIR SwinIR code available and checkpoint `.pth`
-
-Example install:
-
-```powershell
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
-pip install lightning diffusers transformers pillow numpy
-```
-
-## 2) Environment variable
-
-`model.py` expects `KAIR_ROOT` to point to the folder that contains `models/network_swinir.py`.
-
-PowerShell:
-
-```powershell
-$env:KAIR_ROOT = "C:/Users/Estudiante/Downloads/3D-Reconstruction-Histological-Imaging/KAIR"
-```
-
-## 3) Expected training data format (interpolation)
-
-`train_interpolation_diffusion.py` reads a flat or recursive folder of images and parses numeric IDs from filenames.
+- PyTorch
+- diffusers
+- Pillow
+- numpy
 
 Example:
 
-```text
-train_slices/
-  slice_00001_HE_full.png
-  slice_00002_HE_full.png
-  ...
-val_slices/
-  slice_00001_HE_full.png
-  slice_00002_HE_full.png
-  ...
+```powershell
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+pip install diffusers pillow numpy
 ```
 
-The script builds triplets `(top, mid, bottom)` with gaps defined by `--train_gaps` and `--val_gaps`.
-
-## 4) Train interpolation model
-
-From repository root:
+## Single-pair inference
 
 ```powershell
-python histo_diffusion/train_interpolation_diffusion.py train \
-  --train_root "C:/data/histo/train_slices" \
-  --val_root "C:/data/histo/val_slices" \
-  --swinir_ckpt "C:/data/checkpoints/70000_G.pth" \
-  --model_id "sd2-community/stable-diffusion-2-1" \
-  --train_gaps "1-15" \
-  --val_gaps "1-15" \
-  --batch_size 1 \
-  --num_workers 4 \
-  --train_crop_size 0 \
-  --val_crop_size 0 \
-  --max_steps 205000 \
-  --lr 1e-4 \
-  --precision 32 \
-  --val_check_interval 2000 \
-  --save_every_n_steps 10000 \
-  --save_top_k 1 \
-  --save_last
+python histo_diffusion/infer_slerp.py single \
+  --img_top "C:/data/slice_00010.png" \
+  --img_bottom "C:/data/slice_00012.png" \
+  --out "C:/data/slice_00011_pred.png" \
+  --vae_path "C:/checkpoints/vae_histo_best" \
+  --alpha 0.5
 ```
 
-Notes:
+If you do not provide `--vae_path`, the script loads `--model_id` (default: `stabilityai/sd-vae-ft-mse`).
 
-- `--train_gaps` accepts ranges/lists, for example: `1-3,5,8`.
-- Use lower `--batch_size` if VRAM is limited.
-
-## 5) Recursive DID inference (fill all missing indices)
+## Batch inference (adjacent pairs)
 
 ```powershell
-python histo_diffusion/train_interpolation_diffusion.py infer_did \
-  --checkpoint "C:/data/checkpoints/interp.ckpt" \
-  --swinir_ckpt "C:/data/checkpoints/70000_G.pth" \
-  --model_id "sd2-community/stable-diffusion-2-1" \
-  --start_img "C:/data/endpoints/slice_00000_HE_full.png" \
-  --end_img "C:/data/endpoints/slice_00020_HE_full.png" \
-  --start_index 0 \
-  --end_index 20 \
-  --out_dir "C:/data/results_did" \
-  --steps 50 \
+python histo_diffusion/infer_slerp.py batch \
+  --input_dir "C:/data/zstack" \
+  --out_dir "C:/data/out_mid" \
+  --vae_path "C:/checkpoints/vae_histo_best" \
+  --alpha 0.5
+```
+
+## Evaluation by gap
+
+```powershell
+python histo_diffusion/eval_interpolation_metrics.py \
+  --data_root "C:/data/zstack" \
+  --vae_path "C:/checkpoints/vae_histo_best" \
+  --gaps "1,2,4,8" \
+  --max_samples_per_gap 100 \
   --alpha 0.5 \
-  --seed 42 \
-  --name_pad 5 \
-  --name_suffix "_HE_full" \
-  --ext "png"
+  --out_dir "./metrics_eval_vae_slerp"
 ```
 
-This recursively generates midpoint slices (10, then 5/15, then 2/7/12/17, etc.) until all integer positions are filled.
+## Notes
 
-## 6) Pairwise Slerp inference
-
-```powershell
-python histo_diffusion/infer_slerp.py \
-  --img_top "C:/data/endpoints/slice_00100_HE_full.png" \
-  --img_bottom "C:/data/endpoints/slice_00102_HE_full.png" \
-  --checkpoint "C:/data/checkpoints/interp.ckpt" \
-  --swinir_ckpt "C:/data/checkpoints/70000_G.pth" \
-  --out "C:/data/results/mid_00101.png" \
-  --alpha 0.5 \
-  --steps 50 \
-  --seed 42
-```
-
-## 7) Quick troubleshooting
-
-- `Set KAIR_ROOT...` error: set `$env:KAIR_ROOT` correctly.
-- OOM on GPU: reduce image size, use tiling options in `infer_slerp.py`, or lower batch size.
-- Missing triplets: confirm filenames include numeric IDs and that selected gaps are valid for your index range.
+- Inputs are expected in RGB and converted to `[0,1]`.
+- A reflect padding to multiples of 64 is applied before encoding.
+- `alpha=0.5` gives the midpoint latent.

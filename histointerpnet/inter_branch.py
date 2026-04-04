@@ -1,0 +1,84 @@
+# -------------------------------------------------------
+# MANUAL SETUP REQUIRED BEFORE RUNNING:
+# 1. git clone https://github.com/princeton-vl/RAFT.git
+# 2. cd RAFT && pip install -e . && cd ..
+# 3. cd RAFT && bash scripts/download_models.sh && cd ..
+# 4. Verify ./RAFT/models/raft-small.pth EXISTS.
+#    DO NOT use raft-sintel.pth — wrong architecture.
+# 5. sys.path injection is done automatically below.
+# -------------------------------------------------------
+import sys, os
+sys.path.append(os.path.join(os.path.dirname(__file__),
+                             '..', 'RAFT', 'core'))
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class RAFTLiteHistology(nn.Module):
+    def __init__(self, raft_weights_path="./RAFT/models/raft-small.pth", iters_train=12, iters_infer=6):
+        super().__init__()
+        from raft import RAFT
+        from utils.utils import InputPadder
+
+        class Args:
+            small = True
+            mixed_precision = True
+            alternate_corr = False
+
+        self.model = RAFT(Args())
+
+        state = torch.load(raft_weights_path, map_location="cpu")
+        new_state = {k.replace("module.", ""): v for k, v in state.items()}
+        self.model.load_state_dict(new_state, strict=True)
+
+        self.iters_train = iters_train
+        self.iters_infer = iters_infer
+        self._InputPadder = InputPadder
+
+    def forward(self, img1, img2, training=True):
+        img1_ = (img1 + 1.0) * 127.5
+        img2_ = (img2 + 1.0) * 127.5
+
+        padder = self._InputPadder(img1_.shape)
+        img1_p, img2_p = padder.pad(img1_, img2_)
+
+        iters = self.iters_train if training else self.iters_infer
+
+        if training:
+            _, flow_up = self.model(img1_p, img2_p, iters=iters, test_mode=False)
+        else:
+            _, flow_up = self.model(img1_p, img2_p, iters=iters, test_mode=True)
+
+        if isinstance(flow_up, (list, tuple)):
+            flow_up = flow_up[-1]
+
+        flow = padder.unpad(flow_up)
+        return flow
+
+
+def get_raft_finetuning_loss(flow, src, tgt):
+    """Warp src with flow and compute L1 to target."""
+    b, _, h, w = src.shape
+    grid_y, grid_x = torch.meshgrid(
+        torch.arange(h, dtype=torch.float32, device=flow.device),
+        torch.arange(w, dtype=torch.float32, device=flow.device),
+        indexing="ij",
+    )
+    grid = torch.stack([grid_x, grid_y], dim=0)
+    grid = grid.unsqueeze(0).expand(b, -1, -1, -1)
+
+    grid_new = grid + flow
+    grid_new[:, 0] = 2.0 * grid_new[:, 0] / (w - 1) - 1.0
+    grid_new[:, 1] = 2.0 * grid_new[:, 1] / (h - 1) - 1.0
+    grid_new = grid_new.permute(0, 2, 3, 1)
+
+    warped = F.grid_sample(
+        src,
+        grid_new,
+        mode="bilinear",
+        align_corners=True,
+        padding_mode="border",
+    )
+    return F.l1_loss(warped, tgt)

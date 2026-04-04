@@ -26,6 +26,11 @@ class RAFTLiteHistology(nn.Module):
             small = True
             mixed_precision = True
             alternate_corr = False
+            dropout = 0.0
+
+            def __contains__(self, item):
+                # RAFT checks options via syntax like: 'dropout' in args.
+                return hasattr(self, item)
 
         self.model = RAFT(Args())
 

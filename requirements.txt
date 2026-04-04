@@ -3,6 +3,7 @@ torchvision==0.17.0
 timm==0.9.16
 einops==0.7.0
 diffusers==0.27.2
+huggingface_hub==0.25.2
 accelerate==0.29.3
 kornia==0.7.2
 opencv-python==4.9.0.80

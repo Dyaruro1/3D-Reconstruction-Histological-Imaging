@@ -62,14 +62,15 @@ class HistoInterpDataset(Dataset):
                     self.triplets.append(("slices", None, i))
 
     def _find_slice_files(self, root_dir):
-        # Include common typo '.tiif' so slightly inconsistent exports still load.
-        patterns = ["**/*.tif", "**/*.tiff", "**/*.tiif"]
+        # Case-insensitive scan is more robust on mixed cloud exports.
+        valid_ext = {".tif", ".tiff", ".tiif"}  # '.tiif' handles common typo.
         paths = []
-        for pattern in patterns:
-            paths.extend(glob.glob(os.path.join(root_dir, pattern), recursive=True))
-
-        # Avoid accidentally treating stacked volume files as individual 2D slices.
-        paths = [p for p in paths if os.path.basename(p).lower() != "volume_rgb.tif"]
+        for dirpath, _, filenames in os.walk(root_dir):
+            for fname in filenames:
+                stem, ext = os.path.splitext(fname)
+                _ = stem
+                if ext.lower() in valid_ext and fname.lower() != "volume_rgb.tif":
+                    paths.append(os.path.join(dirpath, fname))
 
         def numeric_key(path):
             stem = os.path.splitext(os.path.basename(path))[0]

@@ -52,9 +52,24 @@ class RAFTLiteHistology(nn.Module):
         iters = self.iters_train if training else self.iters_infer
 
         if training:
-            _, flow_up = self.model(img1_p, img2_p, iters=iters, test_mode=False)
+            # RAFT train-mode often returns a list of flow predictions.
+            out = self.model(img1_p, img2_p, iters=iters, test_mode=False)
+            if isinstance(out, (list, tuple)):
+                # If this is a list of multi-iteration flows, use the final refined flow.
+                if len(out) > 0 and isinstance(out[0], torch.Tensor):
+                    flow_up = out[-1]
+                else:
+                    # Some forks may still return (flow_low, flow_up) in train mode.
+                    flow_up = out[-1]
+            else:
+                flow_up = out
         else:
-            _, flow_up = self.model(img1_p, img2_p, iters=iters, test_mode=True)
+            out = self.model(img1_p, img2_p, iters=iters, test_mode=True)
+            # Standard RAFT test-mode returns (flow_low, flow_up).
+            if isinstance(out, (list, tuple)):
+                flow_up = out[-1]
+            else:
+                flow_up = out
 
         if isinstance(flow_up, (list, tuple)):
             flow_up = flow_up[-1]

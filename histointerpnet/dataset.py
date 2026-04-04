@@ -9,7 +9,12 @@ from torch.utils.data import Dataset
 
 
 class HistoInterpDataset(Dataset):
-    """Slice-index split dataset for self-supervised histology interpolation."""
+    """Slice-index split dataset for self-supervised histology interpolation.
+
+    Supports two on-disk layouts:
+    1) Stacked 4D volume files named volume_rgb.tif.
+    2) Ordered per-slice TIFF files (e.g. 0000.tiff, 0001.tiff, ...).
+    """
 
     def __init__(
         self,
@@ -25,23 +30,57 @@ class HistoInterpDataset(Dataset):
         self.n_candidates = n_candidates
         self.augment = augment
 
+        # Keep this cache for stacked volumes as originally designed.
+        self._cache = OrderedDict()
+        self.slice_paths = None
+
         volume_paths = sorted(
             glob.glob(os.path.join(rgb_dir, "**", "volume_rgb.tif"), recursive=True)
         )
-        if not volume_paths:
-            raise FileNotFoundError(f"No volume_rgb.tif found under: {rgb_dir}")
 
         self.triplets = []
-        for vol_path in volume_paths:
-            with tifffile.TiffFile(vol_path) as tif:
-                n_slices = len(tif.pages)
+        if volume_paths:
+            for vol_path in volume_paths:
+                with tifffile.TiffFile(vol_path) as tif:
+                    n_slices = len(tif.pages)
 
+                for i in range(0, n_slices - 2, 2):
+                    if self._keep_for_split(i):
+                        self.triplets.append(("volume", vol_path, i))
+        else:
+            # Direct-slice fallback for cloud datasets already exported as 2D TIFFs.
+            slice_paths = self._find_slice_files(rgb_dir)
+            if not slice_paths:
+                raise FileNotFoundError(
+                    f"No volume_rgb.tif or per-slice TIFF files found under: {rgb_dir}"
+                )
+
+            self.slice_paths = slice_paths
+            n_slices = len(self.slice_paths)
             for i in range(0, n_slices - 2, 2):
                 if self._keep_for_split(i):
-                    self.triplets.append((vol_path, i))
+                    self.triplets.append(("slices", None, i))
 
-        # LRU cache for loaded volumes; max 3 entries.
-        self._cache = OrderedDict()
+    def _find_slice_files(self, root_dir):
+        # Include common typo '.tiif' so slightly inconsistent exports still load.
+        patterns = ["**/*.tif", "**/*.tiff", "**/*.tiif"]
+        paths = []
+        for pattern in patterns:
+            paths.extend(glob.glob(os.path.join(root_dir, pattern), recursive=True))
+
+        # Avoid accidentally treating stacked volume files as individual 2D slices.
+        paths = [p for p in paths if os.path.basename(p).lower() != "volume_rgb.tif"]
+
+        def numeric_key(path):
+            stem = os.path.splitext(os.path.basename(path))[0]
+            parent = os.path.dirname(path)
+            try:
+                return (parent, 0, int(stem))
+            except ValueError:
+                # Fallback keeps deterministic ordering for non-numeric names.
+                return (parent, 1, stem)
+
+        return sorted(paths, key=numeric_key)
 
     def _keep_for_split(self, i):
         if self.split == "train":
@@ -95,13 +134,22 @@ class HistoInterpDataset(Dataset):
         t = torch.from_numpy(img_np).float()
         return t.permute(2, 0, 1) / 127.5 - 1.0
 
-    def __getitem__(self, idx):
-        vol_path, i = self.triplets[idx]
-        vol = self._load_volume(vol_path)
+    def _load_triplet_slices(self, i):
+        ia_np = tifffile.imread(self.slice_paths[i])
+        igt_np = tifffile.imread(self.slice_paths[i + 1])
+        ib_np = tifffile.imread(self.slice_paths[i + 2])
+        return ia_np, igt_np, ib_np
 
-        ia_np = vol[i]
-        igt_np = vol[i + 1]
-        ib_np = vol[i + 2]
+    def __getitem__(self, idx):
+        source_type, source_path, i = self.triplets[idx]
+
+        if source_type == "volume":
+            vol = self._load_volume(source_path)
+            ia_np = vol[i]
+            igt_np = vol[i + 1]
+            ib_np = vol[i + 2]
+        else:
+            ia_np, igt_np, ib_np = self._load_triplet_slices(i)
 
         top, left = self._select_tissue_patch(ia_np, self.patch_size, self.n_candidates)
         p = self.patch_size

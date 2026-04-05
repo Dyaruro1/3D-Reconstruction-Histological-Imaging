@@ -63,25 +63,13 @@ def infer_full_resolution(
     patch_size=256,
     stride=128,
 ):
-    """Sliding-window inference with smooth overlap blending for full-resolution output."""
+    """Sliding-window inference with overlap averaging for full-resolution output."""
     h, w, _ = ia_np.shape
     h_starts = get_window_starts(h, patch_size, stride)
     w_starts = get_window_starts(w, patch_size, stride)
 
     acc = np.zeros((h, w, 3), dtype=np.float32)
     weight = np.zeros((h, w, 1), dtype=np.float32)
-
-    # Smooth blending window reduces visible seams between neighboring patches.
-    if patch_size > 1:
-        wy = np.hanning(patch_size).astype(np.float32)
-        wx = np.hanning(patch_size).astype(np.float32)
-        win2d = np.outer(wy, wx)
-        win2d = win2d / max(win2d.max(), 1e-6)
-        # Keep non-zero floor so border-only regions remain well-defined.
-        win2d = np.maximum(win2d, 1e-3)
-    else:
-        win2d = np.ones((patch_size, patch_size), dtype=np.float32)
-    blend = win2d[..., None]  # [H, W, 1]
 
     for top in h_starts:
         for left in w_starts:
@@ -102,8 +90,8 @@ def infer_full_resolution(
                 .astype(np.float32)
             )
 
-            acc[top : top + patch_size, left : left + patch_size] += pred_np * blend
-            weight[top : top + patch_size, left : left + patch_size] += blend
+            acc[top : top + patch_size, left : left + patch_size] += pred_np
+            weight[top : top + patch_size, left : left + patch_size] += 1.0
 
     out = acc / np.maximum(weight, 1.0)
     return np.clip(out, 0, 255).astype(np.uint8)

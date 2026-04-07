@@ -105,6 +105,18 @@ def main():
     parser.add_argument("--output", type=str, required=True)
     parser.add_argument("--gt", type=str, default=None)
     parser.add_argument(
+        "--raft_weights",
+        type=str,
+        default="./RAFT/models/raft-small.pth",
+        help="Ruta al checkpoint de RAFT usado para inicializar el modulo de flujo.",
+    )
+    parser.add_argument(
+        "--raft_core_dir",
+        type=str,
+        default=None,
+        help="Ruta a RAFT/core si RAFT no esta instalado como paquete.",
+    )
+    parser.add_argument(
         "--full_res",
         action="store_true",
         help="Run sliding-window full-resolution inference instead of center-crop 256x256.",
@@ -131,7 +143,10 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     backbone = SharedResNet34Backbone().to(device)
-    raft = RAFTLiteHistology().to(device)
+    raft = RAFTLiteHistology(
+        raft_weights_path=args.raft_weights,
+        raft_core_dir=args.raft_core_dir,
+    ).to(device)
     intra = INTRABranch().to(device)
     fusion = MultiScaleFusion().to(device)
     decoder = HistoInterpDecoder().to(device)

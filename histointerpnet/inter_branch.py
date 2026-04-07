@@ -5,22 +5,54 @@
 # 3. cd RAFT && bash scripts/download_models.sh && cd ..
 # 4. Verify ./RAFT/models/raft-small.pth EXISTS.
 #    DO NOT use raft-sintel.pth — wrong architecture.
-# 5. sys.path injection is done automatically below.
+# 5. If RAFT is not installed, pass --raft_core_dir to training/inference.
 # -------------------------------------------------------
-import sys, os
-sys.path.append(os.path.join(os.path.dirname(__file__),
-                             '..', 'RAFT', 'core'))
+import os
+import sys
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
+def _import_raft_components(raft_core_dir=None):
+    """Import RAFT modules, optionally adding a custom core directory to sys.path."""
+    try:
+        from raft import RAFT  # type: ignore
+        from utils.utils import InputPadder  # type: ignore
+        return RAFT, InputPadder
+    except ModuleNotFoundError:
+        default_core = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "RAFT", "core")
+        )
+        candidate_core = raft_core_dir or default_core
+        candidate_core = os.path.abspath(candidate_core)
+
+        if candidate_core not in sys.path:
+            sys.path.insert(0, candidate_core)
+
+        try:
+            from raft import RAFT  # type: ignore
+            from utils.utils import InputPadder  # type: ignore
+            return RAFT, InputPadder
+        except ModuleNotFoundError as exc:
+            raise ModuleNotFoundError(
+                "No se pudo importar RAFT. Instala RAFT con `pip install -e` o "
+                "pasa un directorio valido con --raft_core_dir (debe apuntar a RAFT/core). "
+                f"Valor recibido: {candidate_core}"
+            ) from exc
+
+
 class RAFTLiteHistology(nn.Module):
-    def __init__(self, raft_weights_path="./RAFT/models/raft-small.pth", iters_train=12, iters_infer=6):
+    def __init__(
+        self,
+        raft_weights_path="./RAFT/models/raft-small.pth",
+        raft_core_dir=None,
+        iters_train=12,
+        iters_infer=6,
+    ):
         super().__init__()
-        from raft import RAFT
-        from utils.utils import InputPadder
+        RAFT, InputPadder = _import_raft_components(raft_core_dir)
 
         class Args:
             small = True
@@ -33,6 +65,12 @@ class RAFTLiteHistology(nn.Module):
                 return hasattr(self, item)
 
         self.model = RAFT(Args())
+
+        if not os.path.exists(raft_weights_path):
+            raise FileNotFoundError(
+                f"No se encontraron pesos de RAFT en: {raft_weights_path}. "
+                "Pasa --raft_weights con una ruta valida."
+            )
 
         state = torch.load(raft_weights_path, map_location="cpu")
         new_state = {k.replace("module.", ""): v for k, v in state.items()}

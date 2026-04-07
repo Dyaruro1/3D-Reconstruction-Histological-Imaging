@@ -113,7 +113,18 @@ def main():
     parser.add_argument("--n_candidates", type=int, default=16)
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--lr", type=float, default=1e-4)
-    parser.add_argument("--raft_weights", type=str, default="./RAFT/models/raft-small.pth")
+    parser.add_argument(
+        "--raft_weights",
+        type=str,
+        default=os.environ.get("RAFT_WEIGHTS", "./RAFT/models/raft-small.pth"),
+        help="Ruta al checkpoint de RAFT (RAFT_WEIGHTS tambien es soportado).",
+    )
+    parser.add_argument(
+        "--raft_core_dir",
+        type=str,
+        default=os.environ.get("RAFT_CORE_DIR", None),
+        help="Ruta a RAFT/core si RAFT no esta instalado como paquete.",
+    )
     parser.add_argument("--log_every", type=int, default=100)
     parser.add_argument("--save_every", type=int, default=5)
     parser.add_argument("--num_workers", type=int, default=4)
@@ -158,7 +169,10 @@ def main():
     amp_enabled = device.type == "cuda"
 
     backbone = SharedResNet34Backbone().to(device)
-    raft = RAFTLiteHistology(args.raft_weights).to(device)
+    raft = RAFTLiteHistology(
+        raft_weights_path=args.raft_weights,
+        raft_core_dir=args.raft_core_dir,
+    ).to(device)
     intra = INTRABranch().to(device)
     fusion = MultiScaleFusion().to(device)
     decoder = HistoInterpDecoder().to(device)

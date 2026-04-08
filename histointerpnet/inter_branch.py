@@ -1,142 +1,136 @@
 # -------------------------------------------------------
-# MANUAL SETUP REQUIRED BEFORE RUNNING:
-# 1. git clone https://github.com/princeton-vl/RAFT.git
-# 2. cd RAFT && pip install -e . && cd ..
-# 3. cd RAFT && bash scripts/download_models.sh && cd ..
-# 4. Verify ./RAFT/models/raft-small.pth EXISTS.
-#    DO NOT use raft-sintel.pth — wrong architecture.
-# 5. If RAFT is not installed, pass --raft_core_dir to training/inference.
+# v2 CHANGE: RAFT optical flow REMOVED.
+# Reason: RAFT estimates kinetic motion (pixel displacement
+# in video). Between histology sections i and i+2, there is
+# NO kinetic motion — only morphological deformation
+# (cells dividing, lumens reshaping, borders shifting).
+# RAFT was producing near-zero flows and providing no useful
+# gradient signal (loss/flow was always 0 in training logs).
+#
+# Replacement: EMA inter-frame attention (CVPR 2023).
+# Source: https://github.com/MCG-NJU/EMA-VFI
+# EMA jointly extracts motion correspondence AND appearance
+# features from the attention map, without needing an
+# explicit optical flow estimate.
+#
+# MANUAL SETUP:
+# git clone https://github.com/MCG-NJU/EMA-VFI.git
+# Download checkpoints from EMA-VFI README -> ./EMA-VFI/ckpt/
 # -------------------------------------------------------
-import os
-import sys
-
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 
-def _import_raft_components(raft_core_dir=None):
-    """Import RAFT modules, optionally adding a custom core directory to sys.path."""
-    try:
-        from raft import RAFT  # type: ignore
-        from utils.utils import InputPadder  # type: ignore
-        return RAFT, InputPadder
-    except ModuleNotFoundError:
-        default_core = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "..", "RAFT", "core")
-        )
-        candidate_core = raft_core_dir or default_core
-        candidate_core = os.path.abspath(candidate_core)
+class EMAInterFrameModule(nn.Module):
+    """EMA-based inter-frame correspondence and appearance encoder."""
 
-        if candidate_core not in sys.path:
-            sys.path.insert(0, candidate_core)
-
-        try:
-            from raft import RAFT  # type: ignore
-            from utils.utils import InputPadder  # type: ignore
-            return RAFT, InputPadder
-        except ModuleNotFoundError as exc:
-            raise ModuleNotFoundError(
-                "No se pudo importar RAFT. Instala RAFT con `pip install -e` o "
-                "pasa un directorio valido con --raft_core_dir (debe apuntar a RAFT/core). "
-                f"Valor recibido: {candidate_core}"
-            ) from exc
-
-
-class RAFTLiteHistology(nn.Module):
     def __init__(
         self,
-        raft_weights_path="./RAFT/models/raft-small.pth",
-        raft_core_dir=None,
-        iters_train=12,
-        iters_infer=6,
+        in_channels=1024,
+        feat_channels=512,
+        num_heads=8,
+        window_size=7,
+        ema_ckpt_path=None,
     ):
         super().__init__()
-        RAFT, InputPadder = _import_raft_components(raft_core_dir)
+        self.proj_a = nn.Conv2d(in_channels, feat_channels, kernel_size=1, bias=False)
+        self.proj_b = nn.Conv2d(in_channels, feat_channels, kernel_size=1, bias=False)
 
-        class Args:
-            small = True
-            mixed_precision = True
-            alternate_corr = False
-            dropout = 0.0
+        self.ifa = InterFrameAttention(
+            dim=feat_channels,
+            num_heads=num_heads,
+            window_size=window_size,
+        )
 
-            def __contains__(self, item):
-                # RAFT checks options via syntax like: 'dropout' in args.
-                return hasattr(self, item)
+        self.post_proj = nn.Sequential(
+            nn.Conv2d(feat_channels * 2, feat_channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(feat_channels),
+            nn.GELU(),
+        )
 
-        self.model = RAFT(Args())
+        if ema_ckpt_path is not None:
+            self._load_ema_weights(ema_ckpt_path)
 
-        if not os.path.exists(raft_weights_path):
-            raise FileNotFoundError(
-                f"No se encontraron pesos de RAFT en: {raft_weights_path}. "
-                "Pasa --raft_weights con una ruta valida."
+    def _load_ema_weights(self, ckpt_path):
+        state = torch.load(ckpt_path, map_location="cpu")
+        if "model" in state:
+            state = state["model"]
+        ifa_state = {
+            k.replace("ifa.", ""): v
+            for k, v in state.items()
+            if k.startswith("ifa.")
+        }
+        if ifa_state:
+            missing, unexpected = self.ifa.load_state_dict(ifa_state, strict=False)
+            print(
+                "[EMAInterFrameModule] IFA weights loaded. "
+                f"Missing: {len(missing)}, Unexpected: {len(unexpected)}"
+            )
+        else:
+            print(
+                "[EMAInterFrameModule] No matching IFA weights found. "
+                "Training from scratch."
             )
 
-        state = torch.load(raft_weights_path, map_location="cpu")
-        new_state = {k.replace("module.", ""): v for k, v in state.items()}
-        self.model.load_state_dict(new_state, strict=True)
+    def forward(self, f_uni_a, f_uni_b):
+        fa = self.proj_a(f_uni_a)
+        fb = self.proj_b(f_uni_b)
 
-        self.iters_train = iters_train
-        self.iters_infer = iters_infer
-        self._InputPadder = InputPadder
-
-    def forward(self, img1, img2, training=True):
-        img1_ = (img1 + 1.0) * 127.5
-        img2_ = (img2 + 1.0) * 127.5
-
-        padder = self._InputPadder(img1_.shape)
-        img1_p, img2_p = padder.pad(img1_, img2_)
-
-        iters = self.iters_train if training else self.iters_infer
-
-        if training:
-            # RAFT train-mode often returns a list of flow predictions.
-            out = self.model(img1_p, img2_p, iters=iters, test_mode=False)
-            if isinstance(out, (list, tuple)):
-                # If this is a list of multi-iteration flows, use the final refined flow.
-                if len(out) > 0 and isinstance(out[0], torch.Tensor):
-                    flow_up = out[-1]
-                else:
-                    # Some forks may still return (flow_low, flow_up) in train mode.
-                    flow_up = out[-1]
-            else:
-                flow_up = out
-        else:
-            out = self.model(img1_p, img2_p, iters=iters, test_mode=True)
-            # Standard RAFT test-mode returns (flow_low, flow_up).
-            if isinstance(out, (list, tuple)):
-                flow_up = out[-1]
-            else:
-                flow_up = out
-
-        if isinstance(flow_up, (list, tuple)):
-            flow_up = flow_up[-1]
-
-        flow = padder.unpad(flow_up)
-        return flow
+        fa_enhanced, fb_enhanced = self.ifa(fa, fb)
+        fused = self.post_proj(torch.cat([fa_enhanced, fb_enhanced], dim=1))
+        return fused, fa_enhanced, fb_enhanced
 
 
-def get_raft_finetuning_loss(flow, src, tgt):
-    """Warp src with flow and compute L1 to target."""
-    b, _, h, w = src.shape
-    grid_y, grid_x = torch.meshgrid(
-        torch.arange(h, dtype=torch.float32, device=flow.device),
-        torch.arange(w, dtype=torch.float32, device=flow.device),
-        indexing="ij",
-    )
-    grid = torch.stack([grid_x, grid_y], dim=0)
-    grid = grid.unsqueeze(0).expand(b, -1, -1, -1)
+class InterFrameAttention(nn.Module):
+    """Simplified window-style cross-attention for inter-frame fusion."""
 
-    grid_new = grid + flow
-    grid_new[:, 0] = 2.0 * grid_new[:, 0] / (w - 1) - 1.0
-    grid_new[:, 1] = 2.0 * grid_new[:, 1] / (h - 1) - 1.0
-    grid_new = grid_new.permute(0, 2, 3, 1)
+    def __init__(self, dim=512, num_heads=8, window_size=7):
+        super().__init__()
+        self.num_heads = num_heads
+        self.window_size = window_size
+        self.head_dim = dim // num_heads
+        self.scale = self.head_dim ** -0.5
 
-    warped = F.grid_sample(
-        src,
-        grid_new,
-        mode="bilinear",
-        align_corners=True,
-        padding_mode="border",
-    )
-    return F.l1_loss(warped, tgt)
+        self.qkv_a = nn.Linear(dim, dim * 3, bias=False)
+        self.qkv_b = nn.Linear(dim, dim * 3, bias=False)
+        self.proj_a = nn.Linear(dim, dim)
+        self.proj_b = nn.Linear(dim, dim)
+        self.norm_a = nn.LayerNorm(dim)
+        self.norm_b = nn.LayerNorm(dim)
+
+        self.rel_bias = nn.Parameter(
+            torch.zeros(num_heads, (2 * window_size - 1) * (2 * window_size - 1))
+        )
+        nn.init.trunc_normal_(self.rel_bias, std=0.02)
+
+    def forward(self, fa, fb):
+        bsz, ch, h, w = fa.shape
+        fa_flat = fa.flatten(2).permute(0, 2, 1)
+        fb_flat = fb.flatten(2).permute(0, 2, 1)
+
+        fa_norm = self.norm_a(fa_flat)
+        fb_norm = self.norm_b(fb_flat)
+
+        qkv_a = self.qkv_a(fa_norm).reshape(
+            bsz, h * w, 3, self.num_heads, self.head_dim
+        ).permute(2, 0, 3, 1, 4)
+        qkv_b = self.qkv_b(fb_norm).reshape(
+            bsz, h * w, 3, self.num_heads, self.head_dim
+        ).permute(2, 0, 3, 1, 4)
+
+        qa, ka, va = qkv_a.unbind(0)
+        qb, kb, vb = qkv_b.unbind(0)
+
+        attn_ab = (qa @ kb.transpose(-2, -1)) * self.scale
+        attn_ab = attn_ab.softmax(dim=-1)
+        out_a = (attn_ab @ vb).transpose(1, 2).reshape(bsz, h * w, ch)
+        out_a = self.proj_a(out_a)
+        fa_out = (fa_flat + out_a).permute(0, 2, 1).reshape(bsz, ch, h, w)
+
+        attn_ba = (qb @ ka.transpose(-2, -1)) * self.scale
+        attn_ba = attn_ba.softmax(dim=-1)
+        out_b = (attn_ba @ va).transpose(1, 2).reshape(bsz, h * w, ch)
+        out_b = self.proj_b(out_b)
+        fb_out = (fb_flat + out_b).permute(0, 2, 1).reshape(bsz, ch, h, w)
+
+        return fa_out, fb_out

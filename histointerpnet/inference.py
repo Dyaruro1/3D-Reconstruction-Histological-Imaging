@@ -3,13 +3,11 @@ import numpy as np
 
 import tifffile
 import torch
-import torch.nn.functional as F
 
-from histointerpnet.backbone import SharedResNet34Backbone
-from histointerpnet.decoder import HistoInterpDecoder
-from histointerpnet.discriminator import PatchGANDiscriminator
-from histointerpnet.fusion import MultiScaleFusion
-from histointerpnet.inter_branch import RAFTLiteHistology
+from histointerpnet.backbone import UNIWithCNNBackbone
+from histointerpnet.decoder import SynthesisDecoder
+from histointerpnet.fusion import FeatureWarpAndFuse
+from histointerpnet.inter_branch import EMAInterFrameModule
 from histointerpnet.intra_branch import INTRABranch
 from histointerpnet.utils import compute_metrics, load_checkpoint, uint8_to_tensor
 
@@ -36,18 +34,25 @@ def get_window_starts(length, patch_size, stride):
     return starts
 
 
-def infer_patch(ia_t, ib_t, backbone, raft, intra, fusion, decoder, device):
+def infer_patch(ia_t, ib_t, backbone, ema_module, intra, fusion, decoder):
     """Run a single 256x256 patch through the full interpolation model."""
     with torch.no_grad():
-        fa = backbone(ia_t)
-        fb = backbone(ib_t)
-        fa[3] = intra(fa[3])
-        fb[3] = intra(fb[3])
+        f_uni_a, cnn_a = backbone(ia_t)
+        f_uni_b, cnn_b = backbone(ib_t)
+        cnn_a[0] = intra(cnn_a[0])
+        cnn_b[0] = intra(cnn_b[0])
 
-        flow = raft(ia_t, ib_t, training=False)
-        fused = fusion(fa, fb, flow)
-        flow_down = F.interpolate(flow, size=32, mode="bilinear", align_corners=False)
-        pred = decoder.forward_inference(fused, flow_down, device)
+        ema_fused, ema_fa, ema_fb = ema_module(f_uni_a, f_uni_b)
+        fusion_dict = fusion(
+            ema_fused,
+            ema_fa,
+            ema_fb,
+            f_uni_a,
+            f_uni_b,
+            cnn_a,
+            cnn_b,
+        )
+        pred = decoder(fusion_dict, ia_t, ib_t)
     return pred
 
 
@@ -55,7 +60,7 @@ def infer_full_resolution(
     ia_np,
     ib_np,
     backbone,
-    raft,
+    ema_module,
     intra,
     fusion,
     decoder,
@@ -79,7 +84,7 @@ def infer_full_resolution(
             ia_t = uint8_to_tensor(ia_crop).unsqueeze(0).to(device)
             ib_t = uint8_to_tensor(ib_crop).unsqueeze(0).to(device)
 
-            pred = infer_patch(ia_t, ib_t, backbone, raft, intra, fusion, decoder, device)
+            pred = infer_patch(ia_t, ib_t, backbone, ema_module, intra, fusion, decoder)
             pred_np = (
                 ((pred.squeeze(0) + 1.0) * 127.5)
                 .clamp(0, 255)
@@ -98,24 +103,13 @@ def infer_full_resolution(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Inference for HistoInterpNet-Lite")
+    parser = argparse.ArgumentParser(description="Inference for HistoPath-InterpNet-v2")
     parser.add_argument("--checkpoint", type=str, required=True)
     parser.add_argument("--slice_a", type=str, required=True)
     parser.add_argument("--slice_b", type=str, required=True)
     parser.add_argument("--output", type=str, required=True)
     parser.add_argument("--gt", type=str, default=None)
-    parser.add_argument(
-        "--raft_weights",
-        type=str,
-        default="./RAFT/models/raft-small.pth",
-        help="Ruta al checkpoint de RAFT usado para inicializar el modulo de flujo.",
-    )
-    parser.add_argument(
-        "--raft_core_dir",
-        type=str,
-        default=None,
-        help="Ruta a RAFT/core si RAFT no esta instalado como paquete.",
-    )
+    parser.add_argument("--ema_weights", type=str, default=None)
     parser.add_argument(
         "--full_res",
         action="store_true",
@@ -142,20 +136,34 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    backbone = SharedResNet34Backbone().to(device)
-    raft = RAFTLiteHistology(
-        raft_weights_path=args.raft_weights,
-        raft_core_dir=args.raft_core_dir,
+    backbone = UNIWithCNNBackbone(
+        lora_rank=8,
+        lora_alpha=16,
+        freeze_uni=True,
     ).to(device)
-    intra = INTRABranch().to(device)
-    fusion = MultiScaleFusion().to(device)
-    decoder = HistoInterpDecoder().to(device)
-    disc = PatchGANDiscriminator().to(device)
 
-    load_checkpoint(args.checkpoint, backbone, raft, intra, fusion, decoder, disc)
+    ema_module = EMAInterFrameModule(
+        in_channels=1024,
+        feat_channels=512,
+        num_heads=8,
+        ema_ckpt_path=args.ema_weights,
+    ).to(device)
+
+    intra = INTRABranch(in_channels=64, out_channels=64).to(device)
+    fusion = FeatureWarpAndFuse().to(device)
+    decoder = SynthesisDecoder().to(device)
+
+    load_checkpoint(
+        args.checkpoint,
+        backbone=backbone,
+        ema_module=ema_module,
+        intra=intra,
+        fusion=fusion,
+        decoder=decoder,
+    )
 
     backbone.eval()
-    raft.eval()
+    ema_module.eval()
     intra.eval()
     fusion.eval()
     decoder.eval()
@@ -174,7 +182,7 @@ def main():
             ia_np,
             ib_np,
             backbone,
-            raft,
+            ema_module,
             intra,
             fusion,
             decoder,
@@ -188,7 +196,7 @@ def main():
 
         ia = uint8_to_tensor(ia_np).unsqueeze(0).to(device)
         ib = uint8_to_tensor(ib_np).unsqueeze(0).to(device)
-        pred = infer_patch(ia, ib, backbone, raft, intra, fusion, decoder, device)
+        pred = infer_patch(ia, ib, backbone, ema_module, intra, fusion, decoder)
         out = (
             ((pred.squeeze(0) + 1.0) * 127.5)
             .clamp(0, 255)

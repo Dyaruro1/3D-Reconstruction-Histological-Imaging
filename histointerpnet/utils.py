@@ -2,21 +2,27 @@ import numpy as np
 import torch
 
 
-def load_checkpoint(path, backbone, raft, intra, fusion, decoder, disc=None):
-    """Load model states from checkpoint and return stored epoch."""
+def load_checkpoint(
+    path,
+    backbone=None,
+    ema_module=None,
+    intra=None,
+    fusion=None,
+    decoder=None,
+):
+    """Load v2 checkpoint states and return stored epoch."""
     ckpt = torch.load(path, map_location="cpu")
-    backbone.load_state_dict(ckpt["backbone"])
-    raft.load_state_dict(ckpt["raft"])
-    intra.load_state_dict(ckpt["intra"])
-    fusion.load_state_dict(ckpt["fusion"])
-    decoder.load_state_dict(ckpt["decoder"])
 
-    if disc is not None:
-        try:
-            disc.load_state_dict(ckpt["disc"])
-        except Exception:
-            # Some checkpoints may be saved without discriminator state.
-            pass
+    if backbone is not None and "backbone" in ckpt:
+        backbone.load_state_dict(ckpt["backbone"], strict=False)
+    if ema_module is not None and "ema_module" in ckpt:
+        ema_module.load_state_dict(ckpt["ema_module"], strict=False)
+    if intra is not None and "intra" in ckpt:
+        intra.load_state_dict(ckpt["intra"], strict=False)
+    if fusion is not None and "fusion" in ckpt:
+        fusion.load_state_dict(ckpt["fusion"], strict=False)
+    if decoder is not None and "decoder" in ckpt:
+        decoder.load_state_dict(ckpt["decoder"], strict=False)
 
     return int(ckpt.get("epoch", 0))
 

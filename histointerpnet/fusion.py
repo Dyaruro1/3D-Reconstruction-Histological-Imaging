@@ -1,69 +1,85 @@
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 
-class CrossAttentionFusion(nn.Module):
-    """Cross-attention fusion for compact spatial feature maps."""
-
-    def __init__(self, dim, num_heads=8):
-        super().__init__()
-        self.norm_q = nn.LayerNorm(dim)
-        self.norm_k = nn.LayerNorm(dim)
-        self.attn = nn.MultiheadAttention(dim, num_heads, batch_first=True)
-        self.proj_out = nn.Linear(dim, dim)
-
-    def forward(self, intra_feat, inter_feat):
-        b, c, h, w = intra_feat.shape
-        q = intra_feat.flatten(2).permute(0, 2, 1)
-        k = inter_feat.flatten(2).permute(0, 2, 1)
-        v = k.clone()
-
-        q = self.norm_q(q)
-        k = self.norm_k(k)
-        out, _ = self.attn(q, k, v)
-        out = self.proj_out(out)
-        out = out.permute(0, 2, 1).reshape(b, c, h, w)
-        return out + intra_feat
-
-
-class MultiScaleFusion(nn.Module):
-    """Multi-level fusion with attention on deep levels only."""
+class FeatureWarpAndFuse(nn.Module):
+    """Attention-guided soft warping and multi-scale feature fusion for v2."""
 
     def __init__(self):
         super().__init__()
-        self.ca_f4 = CrossAttentionFusion(512, num_heads=8)
-        self.ca_f3 = CrossAttentionFusion(256, num_heads=8)
+        self.uni_proj = nn.Conv2d(1024, 512, kernel_size=1, bias=False)
+        self.f3_proj = nn.Conv2d(256, 512, kernel_size=1, bias=False)
 
-        self.concat_proj_f2 = nn.Conv2d(256, 128, kernel_size=1)
-        self.concat_proj_f1 = nn.Conv2d(128, 64, kernel_size=1)
+        # Soft attention warp replaces grid_sample+optical-flow warping.
+        # Histology transitions are deformational/morphological, not rigid pixel motion,
+        # so content-adaptive blending is more stable than displacement fields.
+        self.warp_weights = nn.Sequential(
+            nn.Conv2d(512 * 2, 256, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(256),
+            nn.GELU(),
+            nn.Conv2d(256, 2, kernel_size=1),
+            nn.Softmax(dim=1),
+        )
 
-        self.concat_proj_f4 = nn.Conv2d(1024, 512, kernel_size=1)
-        self.concat_proj_f3 = nn.Conv2d(512, 256, kernel_size=1)
+        self.context_fuse = nn.Sequential(
+            nn.Conv2d(512 + 512 + 512 + 512, 512, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(512),
+            nn.GELU(),
+            nn.Conv2d(512, 512, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(512),
+            nn.GELU(),
+        )
 
-        self.final_proj = nn.Conv2d(960, 6, kernel_size=1)
-        self.pool = nn.AdaptiveAvgPool2d(32)
+        self.fine_fuse = nn.Sequential(
+            nn.Conv2d(64 + 64, 64, kernel_size=1, bias=False),
+            nn.BatchNorm2d(64),
+            nn.GELU(),
+        )
+        self.mid_fuse = nn.Sequential(
+            nn.Conv2d(128 + 128, 128, kernel_size=1, bias=False),
+            nn.BatchNorm2d(128),
+            nn.GELU(),
+        )
 
-    def forward(self, feats_a, feats_b, flow):
-        _ = flow  # Flow is part of forward signature for API compatibility.
-        f4a, f3a, f2a, f1a = feats_a
-        f4b, f3b, f2b, f1b = feats_b
+    def forward(
+        self,
+        ema_fused,
+        ema_fa,
+        ema_fb,
+        f_uni_a,
+        f_uni_b,
+        cnn_feats_a,
+        cnn_feats_b,
+    ):
+        _ = ema_fused  # Reserved for future explicit conditioning without API churn.
+        f1a, f2a, f3a, f4a = cnn_feats_a
+        f1b, f2b, f3b, f4b = cnn_feats_b
+        _ = (f4a, f4b)
 
-        fused_f4 = self.ca_f4(f4a, f4b)
-        fused_f4 = self.concat_proj_f4(torch.cat([fused_f4, f4b], dim=1))
+        uni_a_512 = self.uni_proj(f_uni_a)
+        uni_b_512 = self.uni_proj(f_uni_b)
+        f3a_512 = self.f3_proj(f3a)
+        f3b_512 = self.f3_proj(f3b)
 
-        fused_f3 = self.ca_f3(f3a, f3b)
-        fused_f3 = self.concat_proj_f3(torch.cat([fused_f3, f3b], dim=1))
+        blend_input = torch.cat([ema_fa, ema_fb], dim=1)
+        blend_weights = self.warp_weights(blend_input)
+        alpha_a = blend_weights[:, 0:1]
+        alpha_b = blend_weights[:, 1:2]
 
-        fused_f2 = self.concat_proj_f2(torch.cat([f2a, f2b], dim=1))
-        fused_f1 = self.concat_proj_f1(torch.cat([f1a, f1b], dim=1))
+        warped_a = (ema_fa + uni_a_512 + f3a_512) * alpha_a
+        warped_b = (ema_fb + uni_b_512 + f3b_512) * alpha_b
 
-        target = (64, 64)
-        up_f4 = F.interpolate(fused_f4, target, mode="bilinear", align_corners=False)
-        up_f3 = F.interpolate(fused_f3, target, mode="bilinear", align_corners=False)
-        up_f2 = F.interpolate(fused_f2, target, mode="bilinear", align_corners=False)
+        ctx_fused = self.context_fuse(torch.cat([ema_fa, uni_a_512, ema_fb, uni_b_512], dim=1))
 
-        cat_feat = torch.cat([up_f4, up_f3, up_f2, fused_f1], dim=1)
-        out = self.final_proj(cat_feat)
-        out = self.pool(out)
-        return out
+        fused_f1 = self.fine_fuse(torch.cat([f1a, f1b], dim=1))
+        fused_f2 = self.mid_fuse(torch.cat([f2a, f2b], dim=1))
+
+        return {
+            "ctx": ctx_fused,
+            "warped_a": warped_a,
+            "warped_b": warped_b,
+            "f1": fused_f1,
+            "f2": fused_f2,
+            "f3a": f3a,
+            "f3b": f3b,
+        }

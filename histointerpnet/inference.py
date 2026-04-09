@@ -144,7 +144,8 @@ def infer_full_resolution(
             acc[top : top + patch_size, left : left + patch_size] += pred_np * blend_win
             weight[top : top + patch_size, left : left + patch_size] += blend_win
 
-    out = acc / np.maximum(weight, 1.0)
+    # Use epsilon normalization for weighted blending; clamping to 1.0 darkens borders.
+    out = acc / np.maximum(weight, 1e-6)
     return np.clip(out, 0, 255).astype(np.uint8)
 
 

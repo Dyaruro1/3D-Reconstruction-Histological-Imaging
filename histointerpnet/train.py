@@ -1,4 +1,5 @@
 import argparse
+import glob
 import os
 
 import piq
@@ -20,6 +21,34 @@ from histointerpnet.inter_branch import EMAInterFrameModule
 from histointerpnet.intra_branch import INTRABranch
 from histointerpnet.loss import HybridLoss
 from histointerpnet.utils import load_checkpoint
+
+
+def prune_old_checkpoints(output_dir, keep_last, protected_path=None):
+    """Keep only the most recent ckpt_epoch*.pt files in output_dir."""
+    if keep_last <= 0:
+        return
+
+    ckpt_paths = sorted(glob.glob(os.path.join(output_dir, "ckpt_epoch*.pt")))
+    if len(ckpt_paths) <= keep_last:
+        return
+
+    protected_abs = os.path.abspath(protected_path) if protected_path else None
+    removable = []
+    for path in ckpt_paths:
+        if protected_abs is not None and os.path.abspath(path) == protected_abs:
+            continue
+        removable.append(path)
+
+    excess = len(removable) - keep_last
+    if excess <= 0:
+        return
+
+    for old_path in removable[:excess]:
+        try:
+            os.remove(old_path)
+            print(f"[checkpoint] Removed old checkpoint: {old_path}")
+        except OSError as exc:
+            print(f"[checkpoint] Could not remove {old_path}: {exc}")
 
 
 def build_optimizer(backbone, ema_module, intra, fusion, decoder):
@@ -113,6 +142,12 @@ def main():
     )
     parser.add_argument("--log_every", type=int, default=100)
     parser.add_argument("--save_every", type=int, default=5)
+    parser.add_argument(
+        "--max_checkpoints",
+        type=int,
+        default=3,
+        help="Maximum number of ckpt_epoch*.pt files to keep in output_dir (0 disables pruning).",
+    )
     parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument(
         "--no_amp",
@@ -121,6 +156,9 @@ def main():
     )
     parser.add_argument("--resume", type=str, default=None)
     args = parser.parse_args()
+
+    if args.max_checkpoints < 0:
+        raise ValueError("--max_checkpoints must be >= 0")
 
     os.makedirs(args.output_dir, exist_ok=True)
 
@@ -200,6 +238,13 @@ def main():
         ckpt = torch.load(args.resume, map_location="cpu")
         if "optimizer" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer"])
+
+    # Free space early while preserving the checkpoint used to resume.
+    prune_old_checkpoints(
+        args.output_dir,
+        args.max_checkpoints,
+        protected_path=args.resume,
+    )
 
     writer = SummaryWriter(log_dir=os.path.join(args.output_dir, "tb"))
 
@@ -306,6 +351,7 @@ def main():
                 },
                 ckpt_path,
             )
+            prune_old_checkpoints(args.output_dir, args.max_checkpoints)
 
     writer.close()
 

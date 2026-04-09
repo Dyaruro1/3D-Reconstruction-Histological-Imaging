@@ -125,12 +125,14 @@ def main():
         "--patch_size",
         type=int,
         default=256,
-        help="Patch size for inference; 256 is the supported training-size default.",
+        help="Patch size for inference; must be divisible by 32 (256 is default).",
     )
     args = parser.parse_args()
 
-    if args.patch_size != 256:
-        raise ValueError("This model configuration currently supports patch_size=256 for inference.")
+    if args.patch_size <= 0:
+        raise ValueError("--patch_size must be > 0")
+    if args.patch_size % 32 != 0:
+        raise ValueError("--patch_size must be divisible by 32")
     if args.stride <= 0:
         raise ValueError("--stride must be > 0")
 

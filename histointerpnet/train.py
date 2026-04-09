@@ -82,10 +82,13 @@ def validate(backbone, ema_module, intra, fusion, decoder, val_loader, device, a
                 )
                 pred = decoder(fusion_dict, ia, ib)
 
-            pred01 = (pred + 1.0) / 2.0
-            gt01 = (igt + 1.0) / 2.0
+            pred = torch.nan_to_num(pred, nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
+            gt_safe = torch.nan_to_num(igt, nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
+
+            pred01 = ((pred + 1.0) / 2.0).clamp(0.0, 1.0)
+            gt01 = ((gt_safe + 1.0) / 2.0).clamp(0.0, 1.0)
             ssim_total += piq.ssim(pred01, gt01, data_range=1.0).item()
-            mse_total += F.mse_loss(pred, igt).item()
+            mse_total += F.mse_loss(pred, gt_safe).item()
             n_batches += 1
 
     if n_batches == 0:
@@ -111,6 +114,11 @@ def main():
     parser.add_argument("--log_every", type=int, default=100)
     parser.add_argument("--save_every", type=int, default=5)
     parser.add_argument("--num_workers", type=int, default=4)
+    parser.add_argument(
+        "--no_amp",
+        action="store_true",
+        help="Disable mixed precision for stability (slower but safer).",
+    )
     parser.add_argument("--resume", type=str, default=None)
     args = parser.parse_args()
 
@@ -149,7 +157,7 @@ def main():
     )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    amp_enabled = device.type == "cuda"
+    amp_enabled = (device.type == "cuda") and (not args.no_amp)
 
     backbone = UNIWithCNNBackbone(
         lora_rank=8,
@@ -239,7 +247,16 @@ def main():
                 )
 
                 pred_img = decoder(fusion_dict, ia, ib)
+                if not torch.isfinite(pred_img).all():
+                    bad = int((~torch.isfinite(pred_img)).sum().item())
+                    print(f"[train] Skipping batch with non-finite prediction values: {bad}")
+                    continue
+
                 total_loss, loss_dict = criterion(pred_img, igt)
+
+            if not torch.isfinite(total_loss):
+                print("[train] Skipping batch due to non-finite total loss")
+                continue
 
             scaler.scale(total_loss).backward()
             scaler.unscale_(optimizer)

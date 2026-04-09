@@ -21,6 +21,10 @@ class HybridLoss(nn.Module):
         for p in self._uni_encoder.parameters():
             p.requires_grad = False
 
+    def _sanitize_img(self, x):
+        x = torch.nan_to_num(x, nan=0.0, posinf=1.0, neginf=-1.0)
+        return x.clamp(-1.0, 1.0)
+
     def forward(self, pred, gt):
         if self._uni_encoder is None:
             raise RuntimeError(
@@ -28,11 +32,16 @@ class HybridLoss(nn.Module):
                 "Call criterion.set_uni_encoder(backbone.uni) before training."
             )
 
+        pred = self._sanitize_img(pred)
+        gt = self._sanitize_img(gt)
+
         loss_l1 = F.l1_loss(pred, gt)
 
-        pred01 = (pred + 1.0) / 2.0
-        gt01 = (gt + 1.0) / 2.0
+        pred01 = ((pred + 1.0) / 2.0).clamp(0.0, 1.0)
+        gt01 = ((gt + 1.0) / 2.0).clamp(0.0, 1.0)
         ssim_val = self.piq.ssim(pred01, gt01, data_range=1.0)
+        if not torch.isfinite(ssim_val):
+            ssim_val = pred.new_tensor(0.0)
         loss_ssim = 1.0 - ssim_val
 
         # UNI was pretrained with [0,1] RGB + ImageNet mean/std, while the
@@ -47,12 +56,16 @@ class HybridLoss(nn.Module):
             feat_pred = self._uni_encoder.forward_features(to_uni(pred))[:, 1:, :]
             feat_gt = self._uni_encoder.forward_features(to_uni(gt))[:, 1:, :]
         loss_perc = F.l1_loss(feat_pred, feat_gt)
+        if not torch.isfinite(loss_perc):
+            loss_perc = pred.new_tensor(0.0)
 
         total = (
             self.w_l1 * loss_l1
             + self.w_ssim * loss_ssim
             + self.w_perc * loss_perc
         )
+        if not torch.isfinite(total):
+            total = loss_l1
 
         return total, {
             "l1": loss_l1.item(),

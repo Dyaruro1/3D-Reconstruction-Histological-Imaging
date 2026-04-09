@@ -73,9 +73,6 @@ def build_blend_window(patch_size):
     w = np.hanning(patch_size).astype(np.float32)
     win2d = np.outer(w, w)
     win2d /= max(float(win2d.max()), 1e-8)
-
-    # Keep a small floor so border-only pixels near image edges remain supported.
-    win2d = np.maximum(win2d, 1e-3)
     return win2d[..., None]
 
 
@@ -115,17 +112,29 @@ def infer_full_resolution(
 ):
     """Sliding-window inference with weighted overlap blending for full-resolution output."""
     h, w, _ = ia_np.shape
-    h_starts = get_window_starts(h, patch_size, stride)
-    w_starts = get_window_starts(w, patch_size, stride)
+
+    # Reflect padding moves model's per-patch boundary artifacts outside the
+    # final crop, which suppresses colored seam/ray artifacts in the output.
+    pad = max((patch_size - stride) // 2, 0)
+    if pad > 0:
+        ia_work = np.pad(ia_np, ((pad, pad), (pad, pad), (0, 0)), mode="reflect")
+        ib_work = np.pad(ib_np, ((pad, pad), (pad, pad), (0, 0)), mode="reflect")
+    else:
+        ia_work = ia_np
+        ib_work = ib_np
+
+    h_work, w_work, _ = ia_work.shape
+    h_starts = get_window_starts(h_work, patch_size, stride)
+    w_starts = get_window_starts(w_work, patch_size, stride)
     blend_win = build_blend_window(patch_size)
 
-    acc = np.zeros((h, w, 3), dtype=np.float32)
-    weight = np.zeros((h, w, 1), dtype=np.float32)
+    acc = np.zeros((h_work, w_work, 3), dtype=np.float32)
+    weight = np.zeros((h_work, w_work, 1), dtype=np.float32)
 
     for top in h_starts:
         for left in w_starts:
-            ia_crop = ia_np[top : top + patch_size, left : left + patch_size]
-            ib_crop = ib_np[top : top + patch_size, left : left + patch_size]
+            ia_crop = ia_work[top : top + patch_size, left : left + patch_size]
+            ib_crop = ib_work[top : top + patch_size, left : left + patch_size]
 
             ia_t = uint8_to_tensor(ia_crop).unsqueeze(0).to(device)
             ib_t = uint8_to_tensor(ib_crop).unsqueeze(0).to(device)
@@ -144,8 +153,13 @@ def infer_full_resolution(
             acc[top : top + patch_size, left : left + patch_size] += pred_np * blend_win
             weight[top : top + patch_size, left : left + patch_size] += blend_win
 
-    # Use epsilon normalization for weighted blending; clamping to 1.0 darkens borders.
-    out = acc / np.maximum(weight, 1e-6)
+    out_work = acc / np.maximum(weight, 1e-8)
+
+    if pad > 0:
+        out = out_work[pad : pad + h, pad : pad + w]
+    else:
+        out = out_work
+
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
@@ -182,6 +196,8 @@ def main():
         raise ValueError("--patch_size must be divisible by 32")
     if args.stride <= 0:
         raise ValueError("--stride must be > 0")
+    if args.stride > args.patch_size:
+        raise ValueError("--stride must be <= --patch_size to avoid coverage gaps")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 

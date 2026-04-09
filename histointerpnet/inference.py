@@ -34,8 +34,53 @@ def get_window_starts(length, patch_size, stride):
     return starts
 
 
+def to_rgb_uint8(img, name="input"):
+    """Normalize TIFF inputs to (H,W,3) uint8 expected by training pipeline."""
+    if img.ndim == 2:
+        img = np.stack([img, img, img], axis=-1)
+    elif img.ndim == 3 and img.shape[-1] == 1:
+        img = np.repeat(img, 3, axis=-1)
+    elif img.ndim == 3 and img.shape[-1] == 4:
+        img = img[..., :3]
+    elif img.ndim != 3 or img.shape[-1] != 3:
+        raise ValueError(f"Expected {name} to be grayscale/RGB/RGBA image, got shape {img.shape}")
+
+    if img.dtype == np.uint8:
+        return img
+
+    img = img.astype(np.float32)
+    img_min = float(img.min())
+    img_max = float(img.max())
+
+    # Typical float TIFF export range.
+    if img_max <= 1.0 and img_min >= 0.0:
+        img = img * 255.0
+    # Generic fallback for uint16/float images outside [0,1].
+    elif img_max > img_min:
+        img = (img - img_min) / (img_max - img_min)
+        img = img * 255.0
+    else:
+        img = np.zeros_like(img)
+
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
+def build_blend_window(patch_size):
+    """Cosine window to down-weight patch borders and suppress stitch seams."""
+    if patch_size < 2:
+        return np.ones((patch_size, patch_size, 1), dtype=np.float32)
+
+    w = np.hanning(patch_size).astype(np.float32)
+    win2d = np.outer(w, w)
+    win2d /= max(float(win2d.max()), 1e-8)
+
+    # Keep a small floor so border-only pixels near image edges remain supported.
+    win2d = np.maximum(win2d, 1e-3)
+    return win2d[..., None]
+
+
 def infer_patch(ia_t, ib_t, backbone, ema_module, intra, fusion, decoder):
-    """Run a single 256x256 patch through the full interpolation model."""
+    """Run a single patch through the full interpolation model."""
     with torch.no_grad():
         f_uni_a, cnn_a = backbone(ia_t)
         f_uni_b, cnn_b = backbone(ib_t)
@@ -68,10 +113,11 @@ def infer_full_resolution(
     patch_size=256,
     stride=128,
 ):
-    """Sliding-window inference with overlap averaging for full-resolution output."""
+    """Sliding-window inference with weighted overlap blending for full-resolution output."""
     h, w, _ = ia_np.shape
     h_starts = get_window_starts(h, patch_size, stride)
     w_starts = get_window_starts(w, patch_size, stride)
+    blend_win = build_blend_window(patch_size)
 
     acc = np.zeros((h, w, 3), dtype=np.float32)
     weight = np.zeros((h, w, 1), dtype=np.float32)
@@ -95,8 +141,8 @@ def infer_full_resolution(
                 .astype(np.float32)
             )
 
-            acc[top : top + patch_size, left : left + patch_size] += pred_np
-            weight[top : top + patch_size, left : left + patch_size] += 1.0
+            acc[top : top + patch_size, left : left + patch_size] += pred_np * blend_win
+            weight[top : top + patch_size, left : left + patch_size] += blend_win
 
     out = acc / np.maximum(weight, 1.0)
     return np.clip(out, 0, 255).astype(np.uint8)
@@ -170,14 +216,11 @@ def main():
     fusion.eval()
     decoder.eval()
 
-    ia_np = tifffile.imread(args.slice_a)
-    ib_np = tifffile.imread(args.slice_b)
+    ia_np = to_rgb_uint8(tifffile.imread(args.slice_a), name="--slice_a")
+    ib_np = to_rgb_uint8(tifffile.imread(args.slice_b), name="--slice_b")
 
     if ia_np.shape != ib_np.shape:
         raise ValueError(f"slice_a and slice_b must have identical shape, got {ia_np.shape} vs {ib_np.shape}")
-
-    if ia_np.ndim != 3 or ia_np.shape[-1] != 3:
-        raise ValueError(f"Expected RGB input slices with shape (H,W,3), got {ia_np.shape}")
 
     if args.full_res:
         out = infer_full_resolution(
@@ -211,7 +254,7 @@ def main():
     tifffile.imwrite(args.output, out)
 
     if args.gt is not None:
-        gt_np = tifffile.imread(args.gt)
+        gt_np = to_rgb_uint8(tifffile.imread(args.gt), name="--gt")
 
         if args.full_res:
             if gt_np.shape != out.shape:

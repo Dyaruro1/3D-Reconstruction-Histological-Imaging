@@ -218,6 +218,17 @@ python -m histointerpnet.train \
 	--resume ./checkpoints/run_001/ckpt_epoch0050.pt
 ```
 
+### Reanudar con learning rate mas bajo (fine-tuning)
+
+```
+python -m histointerpnet.train \
+	--rgb_dir ./data/pca_bx_rgb \
+	--output_dir ./checkpoints/run_001 \
+	--resume ./checkpoints/run_001/ckpt_epoch0050.pt \
+	--epochs 120 \
+	--lr_scale 0.2
+```
+
 ### Argumentos principales de train
 
 - `--rgb_dir`: ruta al dataset.
@@ -232,6 +243,7 @@ python -m histointerpnet.train \
 - `--max_checkpoints`: maximo de checkpoints a mantener (default: 3, `0` desactiva poda).
 - `--num_workers`: workers de DataLoader (default: 4).
 - `--no_amp`: desactiva mixed precision.
+- `--lr_scale`: multiplicador global del LR para todos los grupos del optimizador (default: 1.0).
 - `--resume`: reanudacion desde checkpoint.
 
 ### Salidas de entrenamiento

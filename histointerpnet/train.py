@@ -51,7 +51,7 @@ def prune_old_checkpoints(output_dir, keep_last, protected_path=None):
             print(f"[checkpoint] Could not remove {old_path}: {exc}")
 
 
-def build_optimizer(backbone, ema_module, intra, fusion, decoder):
+def build_optimizer(backbone, ema_module, intra, fusion, decoder, lr_scale=1.0):
     lora_params = [
         p
         for n, p in backbone.named_parameters()
@@ -61,19 +61,26 @@ def build_optimizer(backbone, ema_module, intra, fusion, decoder):
     # Single unified optimization setup for v2 (no phase switching).
     # LoRA branch uses the lowest LR to preserve UNI's pretrained H&E priors.
     param_groups = [
-        {"params": lora_params, "lr": 5e-6},
-        {"params": backbone.cnn_stream.parameters(), "lr": 5e-5},
-        {"params": backbone.cnn_s1.parameters(), "lr": 5e-5},
-        {"params": backbone.cnn_s2.parameters(), "lr": 5e-5},
-        {"params": backbone.cnn_s3.parameters(), "lr": 5e-5},
-        {"params": backbone.cnn_s4.parameters(), "lr": 5e-5},
-        {"params": backbone.uni_spatial_proj.parameters(), "lr": 5e-5},
-        {"params": ema_module.parameters(), "lr": 1e-4},
-        {"params": intra.parameters(), "lr": 1e-4},
-        {"params": fusion.parameters(), "lr": 1e-4},
-        {"params": decoder.parameters(), "lr": 1e-4},
+        {"params": lora_params, "lr": 5e-6 * lr_scale},
+        {"params": backbone.cnn_stream.parameters(), "lr": 5e-5 * lr_scale},
+        {"params": backbone.cnn_s1.parameters(), "lr": 5e-5 * lr_scale},
+        {"params": backbone.cnn_s2.parameters(), "lr": 5e-5 * lr_scale},
+        {"params": backbone.cnn_s3.parameters(), "lr": 5e-5 * lr_scale},
+        {"params": backbone.cnn_s4.parameters(), "lr": 5e-5 * lr_scale},
+        {"params": backbone.uni_spatial_proj.parameters(), "lr": 5e-5 * lr_scale},
+        {"params": ema_module.parameters(), "lr": 1e-4 * lr_scale},
+        {"params": intra.parameters(), "lr": 1e-4 * lr_scale},
+        {"params": fusion.parameters(), "lr": 1e-4 * lr_scale},
+        {"params": decoder.parameters(), "lr": 1e-4 * lr_scale},
     ]
     return AdamW(param_groups, weight_decay=1e-4)
+
+
+def scale_optimizer_lrs(optimizer, factor):
+    for group in optimizer.param_groups:
+        group["lr"] *= factor
+        if "initial_lr" in group:
+            group["initial_lr"] *= factor
 
 
 def validate(backbone, ema_module, intra, fusion, decoder, val_loader, device, amp_enabled):
@@ -154,11 +161,19 @@ def main():
         action="store_true",
         help="Disable mixed precision for stability (slower but safer).",
     )
+    parser.add_argument(
+        "--lr_scale",
+        type=float,
+        default=1.0,
+        help="Global LR multiplier for all optimizer parameter groups (use <1.0 for fine-tuning).",
+    )
     parser.add_argument("--resume", type=str, default=None)
     args = parser.parse_args()
 
     if args.max_checkpoints < 0:
         raise ValueError("--max_checkpoints must be >= 0")
+    if args.lr_scale <= 0:
+        raise ValueError("--lr_scale must be > 0")
 
     os.makedirs(args.output_dir, exist_ok=True)
 
@@ -216,8 +231,14 @@ def main():
     criterion = HybridLoss().to(device)
     criterion.set_uni_encoder(backbone.uni)
 
-    optimizer = build_optimizer(backbone, ema_module, intra, fusion, decoder)
-    scheduler = CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
+    optimizer = build_optimizer(
+        backbone,
+        ema_module,
+        intra,
+        fusion,
+        decoder,
+        lr_scale=args.lr_scale,
+    )
 
     scaler = GradScaler(enabled=amp_enabled)
 
@@ -238,6 +259,17 @@ def main():
         ckpt = torch.load(args.resume, map_location="cpu")
         if "optimizer" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer"])
+            if args.lr_scale != 1.0:
+                scale_optimizer_lrs(optimizer, args.lr_scale)
+                print(
+                    f"[resume] Applied --lr_scale={args.lr_scale} to loaded optimizer learning rates."
+                )
+
+    scheduler = CosineAnnealingLR(
+        optimizer,
+        T_max=args.epochs,
+        eta_min=1e-6 * args.lr_scale,
+    )
 
     # Free space early while preserving the checkpoint used to resume.
     prune_old_checkpoints(

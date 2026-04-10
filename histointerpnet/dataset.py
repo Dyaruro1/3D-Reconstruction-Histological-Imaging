@@ -23,12 +23,19 @@ class HistoInterpDataset(Dataset):
         patch_size=256,
         n_candidates=16,
         augment=True,
+        max_gap=1,
+        gap_curriculum=True,
     ):
         self.rgb_dir = rgb_dir
         self.split = split
         self.patch_size = patch_size
         self.n_candidates = n_candidates
         self.augment = augment
+        # max_gap is the curriculum ceiling reached in late training.
+        self.max_gap = max_gap
+        self.gap_curriculum = gap_curriculum
+        # train.py updates this every epoch; default keeps behavior deterministic.
+        self._current_epoch = 1
 
         # Keep this cache for stacked volumes as originally designed.
         self._cache = OrderedDict()
@@ -44,7 +51,7 @@ class HistoInterpDataset(Dataset):
                 with tifffile.TiffFile(vol_path) as tif:
                     n_slices = len(tif.pages)
 
-                for i in range(0, n_slices - 2, 2):
+                for i in range(0, n_slices - 2, 1):
                     if self._keep_for_split(i):
                         self.triplets.append(("volume", vol_path, i))
         else:
@@ -57,7 +64,7 @@ class HistoInterpDataset(Dataset):
 
             self.slice_paths = slice_paths
             n_slices = len(self.slice_paths)
-            for i in range(0, n_slices - 2, 2):
+            for i in range(0, n_slices - 2, 1):
                 if self._keep_for_split(i):
                     self.triplets.append(("slices", None, i))
 
@@ -135,22 +142,48 @@ class HistoInterpDataset(Dataset):
         t = torch.from_numpy(img_np).float()
         return t.permute(2, 0, 1) / 127.5 - 1.0
 
-    def _load_triplet_slices(self, i):
+    def _load_triplet_slices(self, i, gap):
         ia_np = tifffile.imread(self.slice_paths[i])
-        igt_np = tifffile.imread(self.slice_paths[i + 1])
-        ib_np = tifffile.imread(self.slice_paths[i + 2])
+        igt_np = tifffile.imread(self.slice_paths[i + gap])
+        ib_np = tifffile.imread(self.slice_paths[i + 2 * gap])
         return ia_np, igt_np, ib_np
 
     def __getitem__(self, idx):
+        # Curriculum gap scheduling.
+        if self.gap_curriculum and self.split == "train":
+            e = self._current_epoch
+            if e <= 20:
+                gap_limit = 1
+            elif e <= 40:
+                gap_limit = max(1, self.max_gap // 3)
+            elif e <= 60:
+                gap_limit = max(1, self.max_gap * 2 // 3)
+            else:
+                gap_limit = self.max_gap
+        else:
+            # val/test keep adjacent-slice protocol for metric consistency.
+            gap_limit = 1
+
+        import random
+
+        gap = random.randint(1, gap_limit)
+
         source_type, source_path, i = self.triplets[idx]
 
         if source_type == "volume":
             vol = self._load_volume(source_path)
+            # Safety check protects indexing when sampled gap exceeds tail capacity.
+            n_slices = vol.shape[0]
+            if i + 2 * gap >= n_slices:
+                gap = 1
             ia_np = vol[i]
-            igt_np = vol[i + 1]
-            ib_np = vol[i + 2]
+            igt_np = vol[i + gap]
+            ib_np = vol[i + 2 * gap]
         else:
-            ia_np, igt_np, ib_np = self._load_triplet_slices(i)
+            n_slices = len(self.slice_paths)
+            if i + 2 * gap >= n_slices:
+                gap = 1
+            ia_np, igt_np, ib_np = self._load_triplet_slices(i, gap)
 
         top, left = self._select_tissue_patch(ia_np, self.patch_size, self.n_candidates)
         p = self.patch_size
@@ -178,6 +211,7 @@ class HistoInterpDataset(Dataset):
             "Ib": ib,
             "Igt": igt,
             "t": torch.tensor(0.5, dtype=torch.float32),
+            "gap": torch.tensor(gap, dtype=torch.long),
         }
 
     def __len__(self):

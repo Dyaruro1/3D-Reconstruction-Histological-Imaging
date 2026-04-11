@@ -97,11 +97,11 @@ class GramMatrixLoss(nn.Module):
 
 
 class HybridLoss(nn.Module):
-    w_l1 = 0.35
-    w_ssim = 0.30
+    w_l1 = 0.30
+    w_ssim = 0.25
     w_perc = 0.15
-    w_ffl = 0.12
-    w_gram = 0.08
+    w_ffl = 0.18
+    w_gram = 0.12
     w_gan = 0.00
     w_flow = 0.00
 

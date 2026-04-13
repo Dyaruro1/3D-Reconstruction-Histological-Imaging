@@ -21,10 +21,10 @@ class SynthesisDecoder(nn.Module):
         super().__init__()
         # GroupNorm is preferred in the decoder because patch-level training often
         # uses very small batch sizes where BatchNorm statistics become noisy.
-        # 2113 = 512(ctx) + 512(warped_a) + 512(warped_b) + 256(f3a)
-        #      + 256(f3b) + 1(confidence) + 64(t_emb_16).
+        # 2048 = 512(ctx) + 512(warped_a) + 512(warped_b) + 256(f3a)
+        #      + 256(f3b).
         self.enc_in = nn.Sequential(
-            nn.Conv2d(2113, 512, 3, padding=1, bias=False),
+            nn.Conv2d(2048, 512, 3, padding=1, bias=False),
             nn.GroupNorm(32, 512),
             nn.GELU(),
             nn.Conv2d(512, 512, 3, padding=1, bias=False),
@@ -33,7 +33,6 @@ class SynthesisDecoder(nn.Module):
         )
 
         self.bottleneck = BottleneckAttention(512)
-        self.t_adagn = nn.Linear(64, 512 * 2)
 
         self.dec1 = DecoderBlock(512, 512, skip_ch=512)
         self.dec2 = DecoderBlock(256, 256, skip_ch=128)
@@ -58,38 +57,24 @@ class SynthesisDecoder(nn.Module):
             nn.GELU(),
             nn.Conv2d(32, 3, 1),
         )
-        self.t_refine_proj = nn.Linear(64, 32)
-        self.t_delta_proj = nn.Conv2d(32, 3, kernel_size=1, bias=True)
-        # Zero-init prevents temporal bias from perturbing the pretrained
-        # decoder at step 0; t-conditioned refinement grows only when learned.
-        nn.init.constant_(self.t_delta_proj.weight, 0.0)
-        nn.init.constant_(self.t_delta_proj.bias, 0.0)
 
         # Start at zero so the model initially behaves like identity refinement
         # (pred_final == pred_init), then learns residual corrections gradually.
         self.refine_scale = nn.Parameter(torch.zeros(1))
 
-    def forward(self, fusion_dict, Ia, Ib, t_emb_flat):
+    def forward(self, fusion_dict, Ia, Ib):
         ctx = fusion_dict["ctx"]
         warped_a = fusion_dict["warped_a"]
         warped_b = fusion_dict["warped_b"]
         f3a = fusion_dict["f3a"]
         f3b = fusion_dict["f3b"]
-        conf = fusion_dict["confidence"]
-        t_emb_16 = fusion_dict["t_emb_16"]
         f2 = fusion_dict["f2"]
         f1 = fusion_dict["f1"]
 
-        enc_in = torch.cat([ctx, warped_a, warped_b, f3a, f3b, conf, t_emb_16], dim=1)
+        enc_in = torch.cat([ctx, warped_a, warped_b, f3a, f3b], dim=1)
         enc_out = self.enc_in(enc_in)
 
         bn_out = self.bottleneck(enc_out)
-        t_params = self.t_adagn(t_emb_flat)
-        t_scale = t_params[:, :512].unsqueeze(-1).unsqueeze(-1)
-        t_shift = t_params[:, 512:].unsqueeze(-1).unsqueeze(-1)
-        # (1 + scale) keeps modulation residual at initialization; using only
-        # scale*x can collapse activations when scale starts near 0.
-        bn_out = bn_out * (1.0 + t_scale) + t_shift
 
         d1 = self.dec1(bn_out, enc_out)
         d2 = self.dec2(d1, f2)
@@ -101,9 +86,6 @@ class SynthesisDecoder(nn.Module):
 
         refine_in = torch.cat([pred_init, Ia, Ib], dim=1)
         delta = self.refine_head(refine_in)
-        t_ref = self.t_refine_proj(t_emb_flat).unsqueeze(-1).unsqueeze(-1)
-        t_delta_bias = self.t_delta_proj(t_ref.expand(-1, -1, 256, 256))
-        delta = delta + t_delta_bias
 
         effective_scale = self.refine_scale.clamp(min=0.05)
         pred_final = (pred_init + effective_scale * delta).clamp(-1, 1)

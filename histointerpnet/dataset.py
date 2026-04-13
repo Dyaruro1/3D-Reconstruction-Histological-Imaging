@@ -1,5 +1,6 @@
 import glob
 import os
+import random
 from collections import OrderedDict
 
 import numpy as np
@@ -23,7 +24,7 @@ class HistoInterpDataset(Dataset):
         patch_size=256,
         n_candidates=16,
         augment=True,
-        max_gap=1,
+        max_gap=24,
         gap_curriculum=True,
     ):
         self.rgb_dir = rgb_dir
@@ -142,48 +143,70 @@ class HistoInterpDataset(Dataset):
         t = torch.from_numpy(img_np).float()
         return t.permute(2, 0, 1) / 127.5 - 1.0
 
-    def _load_triplet_slices(self, i, gap):
-        ia_np = tifffile.imread(self.slice_paths[i])
-        igt_np = tifffile.imread(self.slice_paths[i + gap])
-        ib_np = tifffile.imread(self.slice_paths[i + 2 * gap])
+    def _load_triplet_slices(self, idx_a, idx_k, idx_b):
+        ia_np = tifffile.imread(self.slice_paths[idx_a])
+        igt_np = tifffile.imread(self.slice_paths[idx_k])
+        ib_np = tifffile.imread(self.slice_paths[idx_b])
         return ia_np, igt_np, ib_np
 
     def __getitem__(self, idx):
         # Curriculum gap scheduling.
         if self.gap_curriculum and self.split == "train":
             e = self._current_epoch
-            if e <= 20:
+            if e <= 15:
                 gap_limit = 1
-            elif e <= 40:
-                gap_limit = max(1, self.max_gap // 3)
-            elif e <= 60:
-                gap_limit = max(1, self.max_gap * 2 // 3)
+            elif e <= 30:
+                gap_limit = min(4, self.max_gap)
+            elif e <= 50:
+                gap_limit = min(12, self.max_gap)
             else:
                 gap_limit = self.max_gap
         else:
             # val/test keep adjacent-slice protocol for metric consistency.
             gap_limit = 1
 
-        import random
-
         gap = random.randint(1, gap_limit)
 
         source_type, source_path, i = self.triplets[idx]
+        idx_a = i
 
         if source_type == "volume":
             vol = self._load_volume(source_path)
-            # Safety check protects indexing when sampled gap exceeds tail capacity.
             n_slices = vol.shape[0]
-            if i + 2 * gap >= n_slices:
+            while idx_a + gap + 1 >= n_slices and gap > 1:
+                gap -= 1
+            if idx_a + gap + 1 >= n_slices:
+                idx_a = max(0, n_slices - 3)
                 gap = 1
-            ia_np = vol[i]
-            igt_np = vol[i + gap]
-            ib_np = vol[i + 2 * gap]
+
+            idx_b = idx_a + gap + 1
+            if gap == 1:
+                idx_k = idx_a + 1
+            else:
+                idx_k = random.randint(idx_a + 1, idx_b - 1)
+
+            t_val = float(idx_k - idx_a) / float(idx_b - idx_a)
+
+            ia_np = vol[idx_a]
+            igt_np = vol[idx_k]
+            ib_np = vol[idx_b]
         else:
             n_slices = len(self.slice_paths)
-            if i + 2 * gap >= n_slices:
+            while idx_a + gap + 1 >= n_slices and gap > 1:
+                gap -= 1
+            if idx_a + gap + 1 >= n_slices:
+                idx_a = max(0, n_slices - 3)
                 gap = 1
-            ia_np, igt_np, ib_np = self._load_triplet_slices(i, gap)
+
+            idx_b = idx_a + gap + 1
+            if gap == 1:
+                idx_k = idx_a + 1
+            else:
+                idx_k = random.randint(idx_a + 1, idx_b - 1)
+
+            t_val = float(idx_k - idx_a) / float(idx_b - idx_a)
+
+            ia_np, igt_np, ib_np = self._load_triplet_slices(idx_a, idx_k, idx_b)
 
         top, left = self._select_tissue_patch(ia_np, self.patch_size, self.n_candidates)
         p = self.patch_size
@@ -210,7 +233,7 @@ class HistoInterpDataset(Dataset):
             "Ia": ia,
             "Ib": ib,
             "Igt": igt,
-            "t": torch.tensor(0.5, dtype=torch.float32),
+            "t": torch.tensor(t_val, dtype=torch.float32),
             "gap": torch.tensor(gap, dtype=torch.long),
         }
 

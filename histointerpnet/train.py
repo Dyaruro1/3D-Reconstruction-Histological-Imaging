@@ -142,6 +142,22 @@ def main():
     parser.add_argument("--n_candidates", type=int, default=16)
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument(
+        "--max_gap",
+        type=int,
+        default=24,
+        help=(
+            "Maximum slice gap between input frames. "
+            "Curriculum grows from 1 to max_gap over epochs. "
+            "Default: 24"
+        ),
+    )
+    parser.add_argument(
+        "--gap_curriculum",
+        action="store_true",
+        default=True,
+        help="Grow allowed gap gradually with epoch number.",
+    )
+    parser.add_argument(
         "--ema_weights",
         type=str,
         default=None,
@@ -183,6 +199,8 @@ def main():
         patch_size=args.patch_size,
         n_candidates=args.n_candidates,
         augment=True,
+        max_gap=args.max_gap,
+        gap_curriculum=args.gap_curriculum,
     )
     val_ds = HistoInterpDataset(
         rgb_dir=args.rgb_dir,
@@ -190,6 +208,8 @@ def main():
         patch_size=args.patch_size,
         n_candidates=args.n_candidates,
         augment=False,
+        max_gap=1,
+        gap_curriculum=False,
     )
 
     train_loader = DataLoader(
@@ -252,6 +272,7 @@ def main():
                 intra=intra,
                 fusion=fusion,
                 decoder=decoder,
+                strict=False,
             )
             + 1
         )
@@ -290,6 +311,8 @@ def main():
     )
 
     for epoch in range(start_epoch, args.epochs + 1):
+        train_ds._current_epoch = epoch
+
         backbone.train()
         ema_module.train()
         intra.train()
@@ -301,12 +324,13 @@ def main():
             ia = batch["Ia"].to(device, non_blocking=True)
             ib = batch["Ib"].to(device, non_blocking=True)
             igt = batch["Igt"].to(device, non_blocking=True)
+            t_batch = batch["t"].to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
 
             with autocast(enabled=amp_enabled):
-                f_uni_a, cnn_a = backbone(ia)
-                f_uni_b, cnn_b = backbone(ib)
+                f_uni_a, cnn_a = backbone(ia, t_val=t_batch)
+                f_uni_b, cnn_b = backbone(ib, t_val=1.0 - t_batch)
 
                 # INTRABranch enriches the finest 64x64 map before cross-frame fusion.
                 cnn_a[0] = intra(cnn_a[0])
@@ -346,6 +370,13 @@ def main():
                 writer.add_scalar("loss/l1", loss_dict["l1"], global_step)
                 writer.add_scalar("loss/ssim", loss_dict["ssim"], global_step)
                 writer.add_scalar("loss/perc", loss_dict["perc"], global_step)
+                writer.add_scalar("loss/edge", loss_dict["edge"], global_step)
+                writer.add_scalar(
+                    "train/gap_mean",
+                    batch["gap"].float().mean().item(),
+                    global_step,
+                )
+                writer.add_scalar("train/t_mean", t_batch.mean().item(), global_step)
 
             pbar.set_postfix(
                 total=f"{total_loss.item():.4f}",

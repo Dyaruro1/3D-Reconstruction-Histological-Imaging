@@ -35,9 +35,9 @@ class UNIWithCNNBackbone(nn.Module):
             nn.GELU(),
         )
 
-        # Stream stem: 3 -> 32 at 128x128.
+        # Stream stem: 4 -> 32 at 128x128 (RGB + t channel).
         self.cnn_stream = nn.Sequential(
-            nn.Conv2d(3, 32, 3, stride=2, padding=1, bias=False),
+            nn.Conv2d(4, 32, 3, stride=2, padding=1, bias=False),
             nn.BatchNorm2d(32),
             nn.GELU(),
         )
@@ -96,7 +96,7 @@ class UNIWithCNNBackbone(nn.Module):
             module = getattr(module, part)
         return module
 
-    def forward(self, x):
+    def forward(self, x, t_val=None):
         # Input arrives in [-1, 1] for generator training stability, but UNI was
         # pretrained with ImageNet-style normalization on [0, 1] RGB.
         # We therefore map to [0,1] and apply mean/std to stay on UNI's training manifold.
@@ -113,7 +113,20 @@ class UNIWithCNNBackbone(nn.Module):
         h_tok = w_tok = int(n_tok**0.5)
         f_uni = patch_tokens.permute(0, 2, 1).reshape(bsz, ch, h_tok, w_tok)
 
-        x_cnn = self.cnn_stream(x)
+        # Build 4-channel CNN input: RGB + spatially constant t channel.
+        bsz_img, _, h_img, w_img = x.shape
+        if t_val is not None:
+            t_channel = t_val.view(bsz_img, 1, 1, 1).expand(bsz_img, 1, h_img, w_img)
+        else:
+            t_channel = torch.full(
+                (bsz_img, 1, h_img, w_img),
+                0.5,
+                dtype=x.dtype,
+                device=x.device,
+            )
+        x_cnn_input = torch.cat([x, t_channel.to(dtype=x.dtype)], dim=1)
+
+        x_cnn = self.cnn_stream(x_cnn_input)
         f1 = self.cnn_s1(x_cnn)
         f2 = self.cnn_s2(f1)
         f3 = self.cnn_s3(f2)

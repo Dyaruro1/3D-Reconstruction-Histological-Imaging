@@ -96,12 +96,39 @@ class GramMatrixLoss(nn.Module):
         return self.loss_weight * loss
 
 
+class EdgeLoss(nn.Module):
+    """
+    Sobel edge loss: penalizes differences in image gradients.
+    Directly sensitive to sharp boundary mismatch in local tissue structure.
+    """
+
+    def __init__(self, loss_weight=1.0):
+        super().__init__()
+        self.loss_weight = loss_weight
+        sobel_x = torch.tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=torch.float32)
+        sobel_y = torch.tensor([[-1, -2, -1], [0, 0, 0], [1, 2, 1]], dtype=torch.float32)
+        self.register_buffer("sobel_x", sobel_x.view(1, 1, 3, 3))
+        self.register_buffer("sobel_y", sobel_y.view(1, 1, 3, 3))
+
+    def _edges(self, x):
+        bsz, ch, h, w = x.shape
+        x_flat = x.reshape(bsz * ch, 1, h, w)
+        gx = F.conv2d(x_flat, self.sobel_x, padding=1)
+        gy = F.conv2d(x_flat, self.sobel_y, padding=1)
+        magnitude = torch.sqrt(gx ** 2 + gy ** 2 + 1e-6)
+        return magnitude.reshape(bsz, ch, h, w)
+
+    def forward(self, pred, gt):
+        return self.loss_weight * F.l1_loss(self._edges(pred), self._edges(gt))
+
+
 class HybridLoss(nn.Module):
-    w_l1 = 0.30
-    w_ssim = 0.25
-    w_perc = 0.15
-    w_ffl = 0.18
+    w_l1 = 0.27
+    w_ssim = 0.23
+    w_perc = 0.13
+    w_ffl = 0.17
     w_gram = 0.12
+    w_edge = 0.08
     w_gan = 0.00
     w_flow = 0.00
 
@@ -115,6 +142,7 @@ class HybridLoss(nn.Module):
         # New sharpness losses (Tier 1).
         self.ffl = FocalFrequencyLoss(loss_weight=1.0, alpha=1.0)
         self.gram = GramMatrixLoss(loss_weight=50.0)
+        self.edge = EdgeLoss(loss_weight=1.0)
 
     def set_uni_encoder(self, uni_model):
         self._uni_encoder = uni_model
@@ -167,12 +195,16 @@ class HybridLoss(nn.Module):
         # Gram Matrix Loss: penalizes texture correlation mismatch.
         loss_gram = self.gram(pred, gt)
 
+        # Edge Loss: penalizes gradient mismatch around tissue boundaries.
+        loss_edge = self.edge(pred, gt)
+
         total = (
             self.w_l1 * loss_l1
             + self.w_ssim * loss_ssim
             + self.w_perc * loss_perc
             + self.w_ffl * loss_ffl
             + self.w_gram * loss_gram
+            + self.w_edge * loss_edge
         )
         if not torch.isfinite(total):
             total = loss_l1
@@ -183,6 +215,7 @@ class HybridLoss(nn.Module):
             "perc": loss_perc.item(),
             "ffl": loss_ffl.item(),
             "gram": loss_gram.item(),
+            "edge": loss_edge.item(),
             "gan": 0.0,
             "flow": 0.0,
         }

@@ -9,20 +9,45 @@ def load_checkpoint(
     intra=None,
     fusion=None,
     decoder=None,
+    t_embedder=None,
+    raft=None,
+    disc=None,
+    strict=True,
 ):
     """Load v2 checkpoint states and return stored epoch."""
     ckpt = torch.load(path, map_location="cpu")
 
-    if backbone is not None and "backbone" in ckpt:
-        backbone.load_state_dict(ckpt["backbone"], strict=False)
-    if ema_module is not None and "ema_module" in ckpt:
-        ema_module.load_state_dict(ckpt["ema_module"], strict=False)
-    if intra is not None and "intra" in ckpt:
-        intra.load_state_dict(ckpt["intra"], strict=False)
-    if fusion is not None and "fusion" in ckpt:
-        fusion.load_state_dict(ckpt["fusion"], strict=False)
-    if decoder is not None and "decoder" in ckpt:
-        decoder.load_state_dict(ckpt["decoder"], strict=False)
+    def _load(module, key, name):
+        if module is None or key not in ckpt:
+            if module is not None:
+                print(
+                    f"[load_checkpoint] {name}: "
+                    f"key not found in checkpoint "
+                    "- initializing randomly"
+                )
+            return
+
+        incompat = module.load_state_dict(ckpt[key], strict=strict)
+        missing = incompat.missing_keys
+        unexpected = incompat.unexpected_keys
+        if missing or unexpected:
+            print(
+                f"[load_checkpoint] {name}: "
+                f"{len(missing)} missing, "
+                f"{len(unexpected)} unexpected "
+                f"(strict={strict})"
+            )
+
+    _load(backbone, "backbone", "backbone")
+    _load(ema_module, "ema_module", "ema_module")
+    _load(intra, "intra", "intra")
+    _load(fusion, "fusion", "fusion")
+    _load(decoder, "decoder", "decoder")
+    _load(t_embedder, "t_embedder", "t_embedder")
+
+    for key in ("raft", "disc"):
+        if key in ckpt:
+            print(f"[load_checkpoint] Skipping legacy key: {key}")
 
     return int(ckpt.get("epoch", 0))
 

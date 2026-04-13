@@ -1,6 +1,9 @@
 import argparse
 import glob
 import os
+import atexit
+import sys
+from datetime import datetime
 
 import piq
 import torch
@@ -21,6 +24,34 @@ from histointerpnet.inter_branch import EMAInterFrameModule
 from histointerpnet.intra_branch import INTRABranch
 from histointerpnet.loss import HybridLoss
 from histointerpnet.utils import load_checkpoint
+
+
+class Tee:
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, data):
+        for stream in self.streams:
+            stream.write(data)
+            stream.flush()
+
+    def flush(self):
+        for stream in self.streams:
+            stream.flush()
+
+
+def setup_run_logging(output_dir):
+    os.makedirs(output_dir, exist_ok=True)
+    log_path = os.path.join(
+        output_dir,
+        f"train_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log",
+    )
+    log_file = open(log_path, "a", buffering=1, encoding="utf-8")
+    sys.stdout = Tee(sys.stdout, log_file)
+    sys.stderr = Tee(sys.stderr, log_file)
+    atexit.register(log_file.close)
+    print(f"[logging] Writing training log to: {log_path}")
+    return log_path
 
 
 def prune_old_checkpoints(output_dir, keep_last, protected_path=None):
@@ -192,6 +223,8 @@ def main():
         raise ValueError("--lr_scale must be > 0")
 
     os.makedirs(args.output_dir, exist_ok=True)
+    setup_run_logging(args.output_dir)
+    print(f"[config] {vars(args)}")
 
     train_ds = HistoInterpDataset(
         rgb_dir=args.rgb_dir,

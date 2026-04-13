@@ -14,28 +14,76 @@ def load_checkpoint(
     disc=None,
     strict=True,
 ):
-    """Load v2 checkpoint states and return stored epoch."""
+    """Load model weights from a checkpoint file.
+
+    strict=True  (default): all keys must match exactly.
+                            Use for val/inference or when
+                            architecture has not changed.
+    strict=False:           allows missing/extra keys and
+                            ignores shape-mismatched tensors.
+                            Required when checkpoint weights do
+                            not match the current architecture.
+    """
     ckpt = torch.load(path, map_location="cpu")
 
+    # strict is captured here in the outer scope and used inside _load via
+    # closure. When strict=False we also drop shape-mismatched tensors before
+    # calling load_state_dict so older checkpoints can still load partially.
     def _load(module, key, name):
-        if module is None or key not in ckpt:
-            if module is not None:
-                print(
-                    f"[load_checkpoint] {name}: "
-                    f"key not found in checkpoint "
-                    "- initializing randomly"
-                )
+        if module is None:
             return
 
-        incompat = module.load_state_dict(ckpt[key], strict=strict)
-        missing = incompat.missing_keys
-        unexpected = incompat.unexpected_keys
+        if key not in ckpt:
+            print(
+                f"[load_checkpoint] {name}: "
+                f"key '{key}' not in checkpoint "
+                f"- skipping (module keeps random init)"
+            )
+            return
+
+        state_dict = ckpt[key]
+        if not strict:
+            current_state = module.state_dict()
+            filtered_state = {}
+            missing = []
+            unexpected = []
+
+            for state_key, tensor in state_dict.items():
+                if state_key not in current_state:
+                    unexpected.append(state_key)
+                    continue
+                if current_state[state_key].shape != tensor.shape:
+                    missing.append(state_key)
+                    continue
+                filtered_state[state_key] = tensor
+
+            for state_key in current_state.keys():
+                if state_key not in filtered_state and state_key not in state_dict:
+                    missing.append(state_key)
+
+            incompat = module.load_state_dict(filtered_state, strict=False)
+            missing = sorted(set(missing + list(incompat.missing_keys)))
+            unexpected = sorted(set(unexpected + list(incompat.unexpected_keys)))
+        else:
+            incompat = module.load_state_dict(state_dict, strict=True)
+            missing = list(incompat.missing_keys)
+            unexpected = list(incompat.unexpected_keys)
+
         if missing or unexpected:
             print(
                 f"[load_checkpoint] {name}: "
-                f"{len(missing)} missing, "
-                f"{len(unexpected)} unexpected "
+                f"{len(missing)} missing keys, "
+                f"{len(unexpected)} unexpected keys "
                 f"(strict={strict})"
+            )
+            if missing:
+                print(f"  Missing  : {missing}")
+            if unexpected:
+                print(f"  Unexpected: {unexpected}")
+        else:
+            print(
+                f"[load_checkpoint] {name}: loaded perfectly "
+                f"(0 missing, 0 unexpected)"
             )
 
     _load(backbone, "backbone", "backbone")
@@ -49,7 +97,9 @@ def load_checkpoint(
         if key in ckpt:
             print(f"[load_checkpoint] Skipping legacy key: {key}")
 
-    return int(ckpt.get("epoch", 0))
+    epoch = int(ckpt.get("epoch", 0))
+    print(f"[load_checkpoint] Checkpoint from epoch {epoch} loaded with strict={strict}")
+    return epoch
 
 
 def tensor_to_uint8(t):

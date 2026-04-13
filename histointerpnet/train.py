@@ -8,7 +8,6 @@ from datetime import datetime
 import piq
 import torch
 import torch.nn.functional as F
-from torch.cuda.amp import GradScaler, autocast
 from torch.nn.utils import clip_grad_norm_
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
@@ -131,7 +130,7 @@ def validate(backbone, ema_module, intra, fusion, decoder, val_loader, device, a
             ib = batch["Ib"].to(device)
             igt = batch["Igt"].to(device)
 
-            with autocast(enabled=amp_enabled):
+            with torch.amp.autocast("cuda", enabled=amp_enabled):
                 f_uni_a, cnn_a = backbone(ia)
                 f_uni_b, cnn_b = backbone(ib)
                 cnn_a[0] = intra(cnn_a[0])
@@ -293,7 +292,7 @@ def main():
         lr_scale=args.lr_scale,
     )
 
-    scaler = GradScaler(enabled=amp_enabled)
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
 
     start_epoch = 1
     if args.resume is not None:
@@ -309,15 +308,10 @@ def main():
             )
             + 1
         )
-
-        ckpt = torch.load(args.resume, map_location="cpu")
-        if "optimizer" in ckpt:
-            optimizer.load_state_dict(ckpt["optimizer"])
-            if args.lr_scale != 1.0:
-                scale_optimizer_lrs(optimizer, args.lr_scale)
-                print(
-                    f"[resume] Applied --lr_scale={args.lr_scale} to loaded optimizer learning rates."
-                )
+        print(
+            f"[resume] Skipping optimizer state load - architecture changed "
+            f"(cnn_stream 3ch->4ch). Optimizer starts fresh from lr_scale={args.lr_scale}."
+        )
 
     scheduler = CosineAnnealingLR(
         optimizer,
@@ -361,7 +355,7 @@ def main():
 
             optimizer.zero_grad(set_to_none=True)
 
-            with autocast(enabled=amp_enabled):
+            with torch.amp.autocast("cuda", enabled=amp_enabled):
                 f_uni_a, cnn_a = backbone(ia, t_val=t_batch)
                 f_uni_b, cnn_b = backbone(ib, t_val=1.0 - t_batch)
 

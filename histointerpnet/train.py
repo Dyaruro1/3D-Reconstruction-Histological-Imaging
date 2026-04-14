@@ -337,8 +337,37 @@ def main():
         + list(decoder.parameters())
     )
 
+    def forward_and_loss(ia, ib, igt, t_batch, use_amp):
+        with torch.amp.autocast("cuda", enabled=use_amp):
+            f_uni_a, cnn_a = backbone(ia, t_val=t_batch)
+            f_uni_b, cnn_b = backbone(ib, t_val=1.0 - t_batch)
+
+            # INTRABranch enriches the finest 64x64 map before cross-frame fusion.
+            cnn_a[0] = intra(cnn_a[0])
+            cnn_b[0] = intra(cnn_b[0])
+
+            ema_fused, ema_fa, ema_fb = ema_module(f_uni_a, f_uni_b)
+            fusion_dict = fusion(
+                ema_fused,
+                ema_fa,
+                ema_fb,
+                f_uni_a,
+                f_uni_b,
+                cnn_a,
+                cnn_b,
+            )
+
+            pred_img = decoder(fusion_dict, ia, ib)
+            total_loss, loss_dict = criterion(pred_img, igt)
+
+        return pred_img, total_loss, loss_dict
+
     for epoch in range(start_epoch, args.epochs + 1):
         train_ds._current_epoch = epoch
+        epoch_recovered_amp = 0
+        epoch_skipped_pred = 0
+        epoch_skipped_loss = 0
+        epoch_skipped_grad = 0
 
         backbone.train()
         ema_module.train()
@@ -355,40 +384,53 @@ def main():
 
             optimizer.zero_grad(set_to_none=True)
 
-            with torch.amp.autocast("cuda", enabled=amp_enabled):
-                f_uni_a, cnn_a = backbone(ia, t_val=t_batch)
-                f_uni_b, cnn_b = backbone(ib, t_val=1.0 - t_batch)
+            pred_img, total_loss, loss_dict = forward_and_loss(
+                ia,
+                ib,
+                igt,
+                t_batch,
+                use_amp=amp_enabled,
+            )
 
-                # INTRABranch enriches the finest 64x64 map before cross-frame fusion.
-                cnn_a[0] = intra(cnn_a[0])
-                cnn_b[0] = intra(cnn_b[0])
+            pred_finite = bool(torch.isfinite(pred_img).all().item())
+            loss_finite = bool(torch.isfinite(total_loss).item())
 
-                ema_fused, ema_fa, ema_fb = ema_module(f_uni_a, f_uni_b)
-                fusion_dict = fusion(
-                    ema_fused,
-                    ema_fa,
-                    ema_fb,
-                    f_uni_a,
-                    f_uni_b,
-                    cnn_a,
-                    cnn_b,
+            # Recover unstable AMP batches by retrying the same forward in fp32.
+            if amp_enabled and (not pred_finite or not loss_finite):
+                pred_img, total_loss, loss_dict = forward_and_loss(
+                    ia,
+                    ib,
+                    igt,
+                    t_batch,
+                    use_amp=False,
                 )
+                pred_finite = bool(torch.isfinite(pred_img).all().item())
+                loss_finite = bool(torch.isfinite(total_loss).item())
+                if pred_finite and loss_finite:
+                    epoch_recovered_amp += 1
+                    print("[train] Recovered unstable AMP batch via fp32 fallback")
 
-                pred_img = decoder(fusion_dict, ia, ib)
-                if not torch.isfinite(pred_img).all():
-                    bad = int((~torch.isfinite(pred_img)).sum().item())
-                    print(f"[train] Skipping batch with non-finite prediction values: {bad}")
-                    continue
+            if not pred_finite:
+                bad = int((~torch.isfinite(pred_img)).sum().item())
+                epoch_skipped_pred += 1
+                print(f"[train] Skipping batch with non-finite prediction values: {bad}")
+                continue
 
-                total_loss, loss_dict = criterion(pred_img, igt)
-
-            if not torch.isfinite(total_loss):
+            if not loss_finite:
+                epoch_skipped_loss += 1
                 print("[train] Skipping batch due to non-finite total loss")
                 continue
 
             scaler.scale(total_loss).backward()
             scaler.unscale_(optimizer)
-            clip_grad_norm_(gen_params, 1.0)
+            grad_norm = clip_grad_norm_(gen_params, 1.0)
+            if not bool(torch.isfinite(grad_norm).item()):
+                epoch_skipped_grad += 1
+                print("[train] Skipping optimizer step due to non-finite gradient norm")
+                optimizer.zero_grad(set_to_none=True)
+                scaler.update()
+                continue
+
             scaler.step(optimizer)
             scaler.update()
 
@@ -411,6 +453,21 @@ def main():
                 ssim=f"{loss_dict['ssim']:.4f}",
             )
             global_step += 1
+
+        if (
+            epoch_recovered_amp > 0
+            or epoch_skipped_pred > 0
+            or epoch_skipped_loss > 0
+            or epoch_skipped_grad > 0
+        ):
+            print(
+                "[train] Stability summary "
+                f"(epoch {epoch:03d}) | "
+                f"recovered_amp={epoch_recovered_amp}, "
+                f"skipped_pred={epoch_skipped_pred}, "
+                f"skipped_loss={epoch_skipped_loss}, "
+                f"skipped_grad={epoch_skipped_grad}"
+            )
 
         val_ssim, val_mse = validate(
             backbone,

@@ -105,32 +105,41 @@ class InterFrameAttention(nn.Module):
 
     def forward(self, fa, fb):
         bsz, ch, h, w = fa.shape
-        fa_flat = fa.flatten(2).permute(0, 2, 1)
-        fb_flat = fb.flatten(2).permute(0, 2, 1)
+        out_dtype = fa.dtype
 
-        fa_norm = self.norm_a(fa_flat)
-        fb_norm = self.norm_b(fb_flat)
+        # Run attention math in fp32 to avoid AMP overflow on long-token dot products.
+        with torch.amp.autocast("cuda", enabled=False):
+            fa_flat = fa.float().flatten(2).permute(0, 2, 1)
+            fb_flat = fb.float().flatten(2).permute(0, 2, 1)
 
-        qkv_a = self.qkv_a(fa_norm).reshape(
-            bsz, h * w, 3, self.num_heads, self.head_dim
-        ).permute(2, 0, 3, 1, 4)
-        qkv_b = self.qkv_b(fb_norm).reshape(
-            bsz, h * w, 3, self.num_heads, self.head_dim
-        ).permute(2, 0, 3, 1, 4)
+            fa_norm = self.norm_a(fa_flat)
+            fb_norm = self.norm_b(fb_flat)
 
-        qa, ka, va = qkv_a.unbind(0)
-        qb, kb, vb = qkv_b.unbind(0)
+            qkv_a = self.qkv_a(fa_norm).reshape(
+                bsz, h * w, 3, self.num_heads, self.head_dim
+            ).permute(2, 0, 3, 1, 4)
+            qkv_b = self.qkv_b(fb_norm).reshape(
+                bsz, h * w, 3, self.num_heads, self.head_dim
+            ).permute(2, 0, 3, 1, 4)
 
-        attn_ab = (qa @ kb.transpose(-2, -1)) * self.scale
-        attn_ab = attn_ab.softmax(dim=-1)
-        out_a = (attn_ab @ vb).transpose(1, 2).reshape(bsz, h * w, ch)
-        out_a = self.proj_a(out_a)
-        fa_out = (fa_flat + out_a).permute(0, 2, 1).reshape(bsz, ch, h, w)
+            qa, ka, va = qkv_a.unbind(0)
+            qb, kb, vb = qkv_b.unbind(0)
 
-        attn_ba = (qb @ ka.transpose(-2, -1)) * self.scale
-        attn_ba = attn_ba.softmax(dim=-1)
-        out_b = (attn_ba @ va).transpose(1, 2).reshape(bsz, h * w, ch)
-        out_b = self.proj_b(out_b)
-        fb_out = (fb_flat + out_b).permute(0, 2, 1).reshape(bsz, ch, h, w)
+            attn_ab = (qa @ kb.transpose(-2, -1)) * self.scale
+            attn_ab = attn_ab - attn_ab.amax(dim=-1, keepdim=True)
+            attn_ab = attn_ab.clamp(min=-60.0, max=0.0).softmax(dim=-1)
+            out_a = (attn_ab @ vb).transpose(1, 2).reshape(bsz, h * w, ch)
+            out_a = self.proj_a(out_a)
+            fa_out = (fa_flat + out_a).permute(0, 2, 1).reshape(bsz, ch, h, w)
 
-        return fa_out, fb_out
+            attn_ba = (qb @ ka.transpose(-2, -1)) * self.scale
+            attn_ba = attn_ba - attn_ba.amax(dim=-1, keepdim=True)
+            attn_ba = attn_ba.clamp(min=-60.0, max=0.0).softmax(dim=-1)
+            out_b = (attn_ba @ va).transpose(1, 2).reshape(bsz, h * w, ch)
+            out_b = self.proj_b(out_b)
+            fb_out = (fb_flat + out_b).permute(0, 2, 1).reshape(bsz, ch, h, w)
+
+            fa_out = torch.nan_to_num(fa_out, nan=0.0, posinf=1e4, neginf=-1e4)
+            fb_out = torch.nan_to_num(fb_out, nan=0.0, posinf=1e4, neginf=-1e4)
+
+        return fa_out.to(dtype=out_dtype), fb_out.to(dtype=out_dtype)

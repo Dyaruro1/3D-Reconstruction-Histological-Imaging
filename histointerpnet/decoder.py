@@ -107,13 +107,25 @@ class BottleneckAttention(nn.Module):
         self.proj = nn.Conv2d(channels, channels, 1)
 
     def forward(self, x):
+        out_dtype = x.dtype
         x = self.down(x)
         bsz, ch, h, w = x.shape
-        tokens = x.flatten(2).permute(0, 2, 1)
-        tokens_norm = self.norm(tokens)
-        attended, _ = self.attn(tokens_norm, tokens_norm, tokens_norm)
-        out = (tokens + attended).permute(0, 2, 1).reshape(bsz, ch, h, w)
-        return self.proj(out)
+
+        # Keep attention in fp32 under AMP to reduce softmax/matmul overflow risk.
+        with torch.amp.autocast("cuda", enabled=False):
+            tokens = x.float().flatten(2).permute(0, 2, 1)
+            tokens_norm = self.norm(tokens)
+            attended, _ = self.attn(
+                tokens_norm,
+                tokens_norm,
+                tokens_norm,
+                need_weights=False,
+            )
+            out = (tokens + attended).permute(0, 2, 1).reshape(bsz, ch, h, w)
+            out = torch.nan_to_num(out, nan=0.0, posinf=1e4, neginf=-1e4)
+            out = self.proj(out)
+
+        return out.to(dtype=out_dtype)
 
 
 class DecoderBlock(nn.Module):

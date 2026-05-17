@@ -78,6 +78,25 @@ tensorboard --logdir="Ruta_Output/logs"
 ```
 Luego ve a `http://localhost:6006` en tu navegador.
 
+### 4. Ejecutar Inferencia (Probar el modelo)
+Para generar el corte intermedio sintético a partir de dos cortes físicos (Corte A y Corte B), utiliza el script `inference.py`. El script automáticamente añade *padding* reflexivo a las imágenes de entrada para asegurar compatibilidad con la red neuronal y luego recorta el resultado temporal para devolver una imagen con las dimensiones exactas a los cortes originales.
+
+Puedes ejecutarlo desde la terminal con el siguiente comando y especificando los argumentos:
+
+```bash
+python inference.py --ckpt checkpoints/best_HE_epoch69_psnr0.00.ckpt \
+                    --img_a ruta/al/corteA.tif \
+                    --img_b ruta/al/corteB.tif \
+                    --out resultados/prediccion_corte_intermedio.tif
+```
+
+**Parámetros configurables en inferencia:**
+- `--ckpt`: **(Obligatorio)** Ruta al archivo `.ckpt` (checkpoint) con los pesos del modelo ya entrenado (ej. `checkpoints/best_HE_epoch69_psnr0.00.ckpt`).
+- `--img_a`: **(Obligatorio)** Ruta de la primera imagen de entrada (Corte físico 1).
+- `--img_b`: **(Obligatorio)** Ruta de la segunda imagen de entrada (Corte físico 2).
+- `--out`: *(Opcional)* Ruta y nombre de archivo para guardar la imagen interpolada generada por el modelo. Por defecto se guarda como `resultado_interpolado.tif` en el directorio de ejecución.
+- `--cpu`: *(Opcional)* Pasa este flag (`--cpu`) si quieres forzar al modelo a ejecutarse en CPU en lugar de la tarjeta gráfica (CUDA). Útil si corres inferencia en una máquina sin GPU.
+
 ---
 
 ## 🧠 Arquitectura y Diseño

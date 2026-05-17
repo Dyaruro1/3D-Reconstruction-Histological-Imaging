@@ -3,6 +3,7 @@ import glob
 import json
 import argparse
 import numpy as np
+import pandas as pd
 from PIL import Image
 
 try:
@@ -41,85 +42,80 @@ def calculate_metrics(img_true_path, img_pred_path):
     # SSIM (Structural Similarity Index)
     s_val = ssim(img_true, img_pred, data_range=255.0, channel_axis=-1)
     
-    return p_val, rmse, s_val, mae
+    return mse, rmse, mae, p_val, s_val
 
-def evaluate_all_steps(gt_dir, preds_base_dir, steps_list, output_json):
+def evaluate_single_step(gt_dir, preds_base_dir, step, output_base):
     """
-    Recorre por cada step, evalúa las predicciones frente al Ground Truth y saca medias.
+    Evalúa las predicciones frente al Ground Truth para un único step.
+    Genera un archivo CSV con las métricas raw para boxplots y otro CSV con las métricas generales descritas.
     """
-    results = {}
+    print(f"\n[*] Evaluando Step {step}...")
     
-    for step in steps_list:
-        print(f"\n[*] Evaluando Step {step}...")
+    step_dir = os.path.join(preds_base_dir, f"step_{step}")
+    if not os.path.exists(step_dir):
+        step_dir = os.path.join(preds_base_dir, str(step))
+    
+    if not os.path.exists(step_dir):
+        print(f"    [!] No se encontró carpeta para el step {step}. (Buscado en: {step_dir})")
+        return
         
-        # Asumimos que las predicciones de cada step están en subcarpetas
-        # Ej. preds_base_dir/step_3/ o preds_base_dir/3/
-        step_dir = os.path.join(preds_base_dir, f"step_{step}")
-        if not os.path.exists(step_dir):
-            step_dir = os.path.join(preds_base_dir, str(step)) # Intento 2 sin el prefijo 'step_'
+    pred_files = glob.glob(os.path.join(step_dir, "*.*"))
+    valid_extensions = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
+    pred_files = [f for f in pred_files if os.path.splitext(f)[1].lower() in valid_extensions]
+    
+    if not pred_files:
+        print(f"    [!] No se encontraron imágenes en la carpeta del step {step}.")
+        return
+
+    metrics_list = []
+
+    for pred_path in pred_files:
+        filename = os.path.basename(pred_path)
+        gt_path = os.path.join(gt_dir, filename)
         
-        if not os.path.exists(step_dir):
-            print(f"    [!] No se encontró carpeta para el step {step}. (Buscado en: {step_dir})")
+        if not os.path.exists(gt_path):
+            print(f"    [!] Advertencia: No se halló el original para {filename} en GT.")
             continue
             
-        pred_files = glob.glob(os.path.join(step_dir, "*.*"))
-        valid_extensions = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
-        pred_files = [f for f in pred_files if os.path.splitext(f)[1].lower() in valid_extensions]
+        mse, rmse, mae, p_val, s_val = calculate_metrics(gt_path, pred_path)
         
-        if not pred_files:
-            print(f"    [!] No se encontraron imágenes en la carpeta del step {step}.")
-            continue
-
-        step_psnr = []
-        step_rmse = []
-        step_ssim = []
-        step_mae = []
-
-        for pred_path in pred_files:
-            filename = os.path.basename(pred_path)
-            gt_path = os.path.join(gt_dir, filename)
-            
-            if not os.path.exists(gt_path):
-                print(f"    [!] Advertencia: No se halló el original para {filename} en GT.")
-                continue
-                
-            p_val, rmse, s_val, mae = calculate_metrics(gt_path, pred_path)
-            
-            step_psnr.append(p_val)
-            step_rmse.append(rmse)
-            step_ssim.append(s_val)
-            step_mae.append(mae)
-            
-        if step_psnr:
-            results[f"step_{step}"] = {
-                "PSNR": float(np.mean(step_psnr)),
-                "RMSE": float(np.mean(step_rmse)),
-                "SSIM": float(np.mean(step_ssim)),
-                "MAE":  float(np.mean(step_mae)),
-                "archivos_evaluados": len(step_psnr)
-            }
-            print(f"    -> Promedio Step {step} - Archivos: {len(step_psnr)}")
-            print(f"       PSNR: {results[f'step_{step}']['PSNR']:.4f}")
-            print(f"       RMSE: {results[f'step_{step}']['RMSE']:.4f}")
-            print(f"       SSIM: {results[f'step_{step}']['SSIM']:.4f}")
-            print(f"       MAE:  {results[f'step_{step}']['MAE']:.4f}")
-        else:
-            print(f"    [!] No se pudieron evaluar imágenes para el step {step}.")
-
-    # Guardar resumen final en reporte
-    if results:
-        with open(output_json, 'w') as f:
-            json.dump(results, f, indent=4)
-        print(f"\n[*] Métricas guardadas exitosamente en: {output_json}")
+        metrics_list.append({
+            "filename": filename,
+            "mse": mse,
+            "rmse": rmse,
+            "mae": mae,
+            "psnr": p_val,
+            "ssim": s_val
+        })
+        
+    if metrics_list:
+        df = pd.DataFrame(metrics_list)
+        
+        # Archivos de salida
+        raw_csv_path = f"{output_base}_step{step}_raw.csv"
+        summary_csv_path = f"{output_base}_step{step}_summary.csv"
+        
+        # Guardar las métricas puras individuales (Ideal para Boxplots)
+        df.to_csv(raw_csv_path, index=False)
+        
+        # Calcular el 'describe()' idéntico a tu tabla y guardarlo
+        df_summary = df[["mse", "rmse", "mae", "psnr", "ssim"]].describe()
+        df_summary.to_csv(summary_csv_path)
+        
+        print(f"    -> Step {step} completado - Archivos evaluados: {len(metrics_list)}")
+        print(f"       [+] Raw Data (para boxplots) guardada en: {raw_csv_path}")
+        print(f"       [+] Summary Data (min, std, mean, max...) guardada en: {summary_csv_path}")
+        
+    else:
+        print(f"    [!] No se pudieron evaluar imágenes para el step {step}.")
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Calcular Métricas de Cortes Histológicos por Step Sizes")
+    parser = argparse.ArgumentParser(description="Calcular Métricas de Cortes Histológicos para un Step en particular")
     parser.add_argument("--gt", type=str, required=True, help="Carpeta de Ground Truth (ej. /kaggle/input/...)")
-    parser.add_argument("--preds", type=str, required=True, help="Carpeta base con las predicciones agrupadas por carpetas de steps (ej. step_3, step_5)")
-    parser.add_argument("--out", type=str, default="resumen_metricas.json", help="Nombre del archivo JSON u output")
+    parser.add_argument("--preds", type=str, required=True, help="Carpeta base con las predicciones agrupadas por carpetas de steps")
+    parser.add_argument("--step", type=int, required=True, help="El step size numérico a evaluar (ej. 3)")
+    parser.add_argument("--out_base", type=str, default="metricas", help="Prefijo del nombre de los archivos CSV de salida")
     
     args = parser.parse_args()
     
-    steps_disponibles = [3, 5, 7, 11, 21, 35, 51]
-    
-    evaluate_all_steps(args.gt, args.preds, steps_disponibles, args.out)
+    evaluate_single_step(args.gt, args.preds, args.step, args.out_base)

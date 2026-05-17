@@ -1,19 +1,7 @@
-# Ignorar TODO KAIR recursivamente
-KAIR/**
+# Checkpoints
+checkpoints/
 
-# Permitir carpetas base
-!KAIR/models/
-!KAIR/model_zoo/
-
-# Volver a ignorar TODO dentro de esas carpetas
-KAIR/models/**
-KAIR/model_zoo/**
-
-# Permitir SOLO archivos específicos
-!KAIR/models/network_swinir.py
-!KAIR/model_zoo/70000_G.pth
-!KAIR/model_zoo/train_swinir_sr_classical_260208_014543.json
-
-# Limpieza extra
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class

@@ -5,6 +5,7 @@ import torch
 from tqdm import tqdm
 
 from src.lightning_module import HEInterpolationModule
+from src.utils import extract_index
 from inference import pad_to_multiple, crop_to_original, load_image, save_image
 
 def generate_predictions(img_dir, ckpt_path, out_base_dir, step, device='cuda'):
@@ -19,13 +20,26 @@ def generate_predictions(img_dir, ckpt_path, out_base_dir, step, device='cuda'):
     model.freeze()
     model.to(device)
 
-    # Cargar y ordenar todas las imágenes
+    # Cargar y ordenar todas las imagenes
     valid_extensions = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
     all_files = glob.glob(os.path.join(img_dir, "*.*"))
     all_files = [f for f in all_files if os.path.splitext(f)[1].lower() in valid_extensions]
-    
-    # Ordenar alfanuméricamente para asegurar secuencia correcta
-    all_files.sort()
+
+    # Ordenar por indice numerico de slice para evitar orden lexicografico
+    files_with_idx = []
+    bad_files = []
+    for f in all_files:
+        idx = extract_index(os.path.basename(f))
+        if idx < 0:
+            bad_files.append(f)
+        else:
+            files_with_idx.append((idx, f))
+
+    if bad_files:
+        print(f"[!] Se ignoraron {len(bad_files)} archivos sin indice de slice valido.")
+
+    files_with_idx.sort(key=lambda x: x[0])
+    all_files = [f for _, f in files_with_idx]
     
     if not all_files:
         print(f"[!] No se encontraron imágenes válidas en {img_dir}")

@@ -3,6 +3,9 @@ import re
 from src.config import ROOT_DIR
 
 def extract_index(filename):
+    stem, _ = os.path.splitext(filename)
+    if stem.isdigit():
+        return int(stem)
     m = re.search(r'slice_(\d+)', filename)
     return int(m.group(1)) if m else -1
 

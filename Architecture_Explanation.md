@@ -93,7 +93,7 @@ x = torch.cat([img_a, img_b], dim=1)
 
 El modelo está gobernado por una penalización híbrida altamente especializada en reconstrucción médica: la `CombinedLoss`.
 
-$$ \text{Loss} = \alpha \cdot \text{L1\_Loss} + (1 - \alpha) \cdot \text{SSIM\_Loss} $$
+$$ \text{Loss} = \alpha \cdot \text{L1\_Loss} + (1 - \alpha) \cdot \text{SSIM Loss} $$
 
 Configurada con $\alpha = 0.8$:
 

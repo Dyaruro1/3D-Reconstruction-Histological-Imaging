@@ -2,7 +2,7 @@ import os
 import torch
 import pytorch_lightning as pl
 from pytorch_lightning.loggers import TensorBoardLogger
-from pytorch_lightning.callbacks import ModelCheckpoint, LearningRateMonitor
+from pytorch_lightning.callbacks import ModelCheckpoint, LearningRateMonitor, EarlyStopping
 
 from src.config import CONFIG, OUTPUT_DIR, LOG_DIR
 from src.dataset import HEDataModule
@@ -46,13 +46,21 @@ def main():
     # Permite ver cómo varía el learning rate con el scheduler (CosineAnnealingLR)
     lr_monitor = LearningRateMonitor(logging_interval='step')
     
+    # Early Stopping detiene el entrenamiento si el PSNR en validación no mejora tras 20 épocas
+    early_stopping = EarlyStopping(
+        monitor='val/psnr',
+        patience=20,
+        mode='max',
+        verbose=True
+    )
+    
     # 7. Configurar el Entrenador (Trainer) de PyTorch Lightning
     trainer = pl.Trainer(
         max_epochs=CONFIG['num_epochs'],
         accelerator='auto',                   # Usa GPU automáticamente si está disponible
         devices=1,
         logger=logger,
-        callbacks=[checkpoint_callback, lr_monitor],
+        callbacks=[checkpoint_callback, lr_monitor, early_stopping],
         gradient_clip_val=CONFIG['grad_clip'],# Previene la explosión del gradiente
         log_every_n_steps=10,
         precision='16-mixed'              # (Opcional) Descomenta si usas GPU para que entrene mucho más rápido y gaste menos VRAM

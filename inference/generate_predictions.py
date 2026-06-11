@@ -6,7 +6,7 @@ from tqdm import tqdm
 
 from src.lightning_module import HEInterpolationModule
 from src.utils import extract_index
-from inference import pad_to_multiple, crop_to_original, load_image, save_image
+from inference.inference import pad_to_multiple, crop_to_original, load_image, save_image
 
 def generate_predictions(img_dir, ckpt_path, out_base_dir, step, device='cuda'):
     """

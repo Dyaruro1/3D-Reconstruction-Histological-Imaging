@@ -57,7 +57,7 @@ bien lo primero y solo aproximadamente lo segundo. Volveré sobre esto en la sec
 
 ## 3. Cómo funciona AMT
 
-![Arquitectura](figura_arquitectura_amt.png)
+![Arquitectura](figura_arquitectura_amt.jepg)
 
 *Figura 1. Esquema del método. En amarillo, lo que añadí respecto a la arquitectura
 original.*
